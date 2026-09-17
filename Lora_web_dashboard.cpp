@@ -1166,9 +1166,13 @@ void handleApiRestore() {
   String appw = jsonStr("ap_pass"); if(appw.length()>=8) loraEepromWriteStringSafe(EEPROM_ADDR_AP_PASS, appw.c_str(), EEPROM_LEN_AP_PASS);
 
   // Integer degiskenleri cek
+  // NOT: wifi_mode / op_mode LORA_EEPROM'da ASCII string olarak degil HAM TEK BYTE
+  // olarak tutulur (bkz. readWifiMode()/readOpMode() - EEPROM.read ile dogrudan okur).
+  // loraEepromWriteStringSafe ile yazilirsa '0'/'1'/'2' karakterleri (0x30-0x32) yazilir,
+  // bu da okuma tarafinda taninmayip sessizce varsayilana (Ev / Ikisi de) duser.
+  EEPROM.write(EEPROM_ADDR_WIFI_MODE, (uint8_t)jsonInt("wifi_mode", 0));
+  EEPROM.write(EEPROM_ADDR_OPMODE, (uint8_t)jsonInt("op_mode", 2));
   char buf[16];
-  snprintf(buf, sizeof(buf), "%d", jsonInt("wifi_mode", 0)); loraEepromWriteStringSafe(EEPROM_ADDR_WIFI_MODE, buf, EEPROM_LEN_WIFI_MODE);
-  snprintf(buf, sizeof(buf), "%d", jsonInt("op_mode", 2)); loraEepromWriteStringSafe(EEPROM_ADDR_OPMODE, buf, EEPROM_LEN_OPMODE);
   snprintf(buf, sizeof(buf), "%d", jsonInt("aprs_interval", 10)); loraEepromWriteStringSafe(EEPROM_ADDR_TIME, buf, EEPROM_LEN_TIME);
   snprintf(buf, sizeof(buf), "%d", jsonInt("aprs_port", 14580)); loraEepromWriteStringSafe(EEPROM_ADDR_PORT, buf, EEPROM_LEN_PORT);
   snprintf(buf, sizeof(buf), "%d", jsonInt("lora_bw", 125)); loraEepromWriteStringSafe(EEPROM_ADDR_BANDWIDTH, buf, EEPROM_LEN_BANDWIDTH);
