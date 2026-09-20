@@ -146,8 +146,8 @@ extern volatile uint8_t lora_rx_history_count;
 /* ---- I2C / OLED ---- */
 // Fiziksel ekran: 1.3" 128x64 I2C OLED, SH1106 surucu (I2C yazma adresi 0x78 = 7-bit 0x3C -
 // AFSK tarafinin 1.3" ekraninda kullandigi surucuyle ayni, bkz. Afsk_display_ui.cpp).
-#define I2C_SDA 2
-#define I2C_SCL 3
+#define I2C_SDA 3
+#define I2C_SCL 2
 
 extern U8G2_SH1106_128X64_NONAME_F_HW_I2C u8g2;
 // OLED fiziksel olarak takili degilse (bkz. setupOled() - I2C bus'ta cihaz ACK vermezse)

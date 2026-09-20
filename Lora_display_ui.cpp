@@ -125,7 +125,7 @@ void setupOled() {
     }
     loraOledMissing = !found;
     if (!found) {
-        Serial.println(F("[OLED] I2C hatinda cihaz bulunamadi (GPIO2/GPIO3) - OLED devre disi, LoRa/dashboard normal calisacak."));
+        Serial.println(F("[OLED] I2C hatinda cihaz bulunamadi (GPIO3=SDA/GPIO2=SCL) - OLED devre disi, LoRa/dashboard normal calisacak."));
         return;
     }
 
