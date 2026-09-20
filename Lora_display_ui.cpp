@@ -7,7 +7,8 @@
 // hem AFSK hem LoRa alt sistemi onu ORTAK kullaniyor. AFSK'nin kendi ayri ekran
 // surucusu (Afsk_display_ui.cpp / initDisplayHardware / displayTask) varsayilan
 // olarak KAPALI (display_type = DISPLAY_NONE) - bu yuzden gercekte calisan tek
-// ekran hatti burasi (LoRa'nin u8g2/SH1107 surucusu). AFSK'nin onemli durum
+// ekran hatti burasi (LoRa'nin u8g2/SH1106 128x64 surucusu, I2C yazma adresi 0x78).
+// AFSK'nin onemli durum
 // bilgilerini de bu DONGUYE (rotation) sayfa olarak eklemek icin, Afsk_globals.h'yi
 // TAMAMEN INCLUDE ETMEDEN (EEPROM makro cakismasi kuralindan dolayi - bkz. ana .ino'daki
 // not), sadece ihtiyac duyulan birkac basit AFSK global degiskeni icin DAR (narrow)
@@ -99,7 +100,7 @@ void drawWrappedText(int x, int y, const String &text) {
         }
     }
 
-    if (line.length() > 0 && cursorY + lineHeight <= 128) {
+    if (line.length() > 0 && cursorY + lineHeight <= 64) {
         u8g2.setCursor(x, cursorY);
         u8g2.print(line);
     }
@@ -118,7 +119,7 @@ void setupOled() {
     Wire.setClock(400000);
 
     bool found = false;
-    for (uint8_t addr = 0x3C; addr <= 0x3D && !found; addr++) { // SH1107 tipik I2C adresleri
+    for (uint8_t addr = 0x3C; addr <= 0x3D && !found; addr++) { // SH1106 tipik I2C adresleri (0x3C = 0x78 yazma adresi)
         Wire.beginTransmission(addr);
         if (Wire.endTransmission() == 0) found = true;
     }
@@ -131,16 +132,17 @@ void setupOled() {
     u8g2.begin();
     u8g2.clearBuffer();
 
-    u8g2.setFont(u8g2_font_logisoso16_tf);
-    int16_t x1 = (128 - u8g2.getStrWidth("LoRa")) / 2;
-    u8g2.drawStr(x1, 40, "LoRa");
-
-    int16_t x2 = (128 - u8g2.getStrWidth("APRS I-GATE")) / 2;
-    u8g2.drawStr(x2, 65, "APRS I-GATE");
+    u8g2.setFont(u8g2_font_7x13B_tr);
+    int16_t x1 = (128 - u8g2.getStrWidth("LoRa APRS")) / 2;
+    u8g2.drawStr(x1, 16, "LoRa APRS");
+    u8g2.drawHLine(0, 20, 128);
 
     u8g2.setFont(u8g2_font_6x10_tr);
-    int16_t x3 = (128 - u8g2.getStrWidth("Smart I-Gate v1.0")) / 2;
-    u8g2.drawStr(x3, 85, "Smart I-Gate v1.0");
+    int16_t x2 = (128 - u8g2.getStrWidth("Smart I-Gate v1.0")) / 2;
+    u8g2.drawStr(x2, 38, "Smart I-Gate v1.0");
+
+    int16_t x3 = (128 - u8g2.getStrWidth("Baslatiliyor...")) / 2;
+    u8g2.drawStr(x3, 55, "Baslatiliyor...");
 
     u8g2.sendBuffer();
     delay(1500);
@@ -169,8 +171,8 @@ void loraDrawAprsSymbolIcon(int x, int y, char table, char code) {
 void loraDrawOledPageDots() {
     for (uint8_t i = 0; i < OLED_PAGE_COUNT; i++) {
         int x = 128 - (OLED_PAGE_COUNT - i) * 8;
-        if (i == loraOledPage) u8g2.drawDisc(x, 122, 2);
-        else u8g2.drawCircle(x, 122, 2);
+        if (i == loraOledPage) u8g2.drawDisc(x, 59, 2);
+        else u8g2.drawCircle(x, 59, 2);
     }
 }
 
@@ -199,42 +201,41 @@ void loraDrawOledPageStatus() {
 
     bool wok = (WiFi.status() == WL_CONNECTED);
     String l1 = wok ? ("WiFi: " + String(WiFi.RSSI()) + "dB") : "WiFi: YOK";
-    u8g2.drawStr(0, 30, l1.c_str());
-    
+    u8g2.drawStr(0, 28, l1.c_str());
+
     String l2 = "APRS-IS: " + String(aprsClient.connected() ? "BAGLI" : "KOPUK");
-    u8g2.drawStr(0, 45, l2.c_str());
-    
+    u8g2.drawStr(0, 40, l2.c_str());
+
     uint8_t op = readOpMode();
     String l3 = (op == 0 ? "Mod: I-Gate" : (op == 1 ? "Mod: Digi" : "Mod: I-Gate+Digi"));
-    u8g2.drawStr(0, 60, l3.c_str());
+    u8g2.drawStr(0, 52, l3.c_str());
 }
 
 void loraDrawOledPageCounters() {
     loraDrawOledHeader("Sayaclar");
-    u8g2.drawStr(0, 30, ("RX: " + String(loraRxCount)).c_str());
-    u8g2.drawStr(0, 45, ("TX: " + String(loraTxCount) + "   DG: " + String(loraDigipeatCount)).c_str());
-    u8g2.drawStr(0, 60, ("IS: " + String(aprsIsCount)).c_str());
-    u8g2.drawStr(0, 75, ("Uptime: " + loraGetUptimeString()).c_str());
+    u8g2.drawStr(0, 28, ("RX: " + String(loraRxCount) + "  TX: " + String(loraTxCount)).c_str());
+    u8g2.drawStr(0, 40, ("DG: " + String(loraDigipeatCount) + "  IS: " + String(aprsIsCount)).c_str());
+    u8g2.drawStr(0, 52, ("Uptime: " + loraGetUptimeString()).c_str());
 }
 
 // ---- PAYLASILAN AFSK SAYFALARI (tek fiziksel OLED, iki alt sistem ortak kullanir) ----
 void loraDrawOledPageAfskStatus() {
     loraDrawOledHeader(aprs_callsign.c_str());
     bool wok = (WiFi.status() == WL_CONNECTED);
-    u8g2.drawStr(0, 30, (wok ? ("WiFi: " + String(WiFi.RSSI()) + "dB") : "WiFi: YOK").c_str());
+    u8g2.drawStr(0, 28, (wok ? ("WiFi: " + String(WiFi.RSSI()) + "dB") : "WiFi: YOK").c_str());
     String isStr = (op_mode == 1) ? "Pasif (Digi Mod)"
                  : (!isConnectedToAPRS) ? "Kopuk"
                  : (aprsVerified ? "Bagli" : "Bagli (Dogrulanmadi)");
-    u8g2.drawStr(0, 45, ("APRS-IS: " + isStr).c_str());
+    u8g2.drawStr(0, 40, ("APRS-IS: " + isStr).c_str());
     String modeStr = (op_mode == 0 ? "Mod: I-Gate" : (op_mode == 1 ? "Mod: Digi" : "Mod: I-Gate+Digi"));
-    u8g2.drawStr(0, 60, modeStr.c_str());
+    u8g2.drawStr(0, 52, modeStr.c_str());
 }
 
 void loraDrawOledPageAfskCounters() {
     loraDrawOledHeader("AFSK Sayaclar");
-    u8g2.drawStr(0, 30, ("RX: " + String(rxCount)).c_str());
-    u8g2.drawStr(0, 45, ("TX: " + String(txCount)).c_str());
-    u8g2.drawStr(0, 60, ("CRC Hata: " + String(crcErrorCount)).c_str());
+    u8g2.drawStr(0, 28, ("RX: " + String(rxCount)).c_str());
+    u8g2.drawStr(0, 40, ("TX: " + String(txCount)).c_str());
+    u8g2.drawStr(0, 52, ("CRC Hata: " + String(crcErrorCount)).c_str());
 }
 
 void loraDrawOledPageLastPacket() {
@@ -242,9 +243,7 @@ void loraDrawOledPageLastPacket() {
     if (lastOledPacketStr.length() == 0) {
         u8g2.drawStr(0, 35, "Henuz paket yok");
     } else {
-        u8g2.setFont(u8g2_font_5x7_tr); // Slightly smaller font for packet text
-        drawWrappedText(0, 30, lastOledPacketStr);
-        u8g2.setFont(u8g2_font_6x10_tr);
+        drawWrappedText(0, 28, lastOledPacketStr);
     }
 }
 
@@ -287,10 +286,12 @@ void loraDrawOledPageCompass() {
     float dist = loraAprsDistanceKm(ownLat, ownLon, foundP.pos.lat, foundP.pos.lon);
     float brng = loraAprsBearingDeg(ownLat, ownLon, foundP.pos.lat, foundP.pos.lon);
 
-    int cx = 25, cy = 60, r = 24;
+    // 128x64 ekrana sigacak kompakt pusula (AFSK tarafinin drawOledPageCompass() ile
+    // ayni tasarim/olcek - bkz. Afsk_display_ui.cpp): sol tarafta kucuk daire, sagda mesaj.
+    int cx = 20, cy = 40, r = 18;
     u8g2.drawCircle(cx, cy, r);
-    u8g2.drawStr(cx - 3, 33, "N");
-    
+    u8g2.drawStr(cx - 3, 22, "N");
+
     for (int a = 0; a < 360; a += 90) {
         double tRad = a * PI / 180.0;
         double sx = sin(tRad), sy = -cos(tRad);
@@ -298,34 +299,34 @@ void loraDrawOledPageCompass() {
         int ix = cx + (int)((r - 4) * sx), iy = cy + (int)((r - 4) * sy);
         u8g2.drawLine(ox, oy, ix, iy);
     }
-    
+
     double rad = brng * PI / 180.0;
     int ex = cx + (int)(r * sin(rad));
     int ey = cy - (int)(r * cos(rad));
-    
+
     double perpX = cos(rad), perpY = sin(rad);
-    int baseW = 5; 
+    int baseW = 4;
     int bx1 = cx + (int)(perpX * baseW);
     int by1 = cy + (int)(perpY * baseW);
     int bx2 = cx - (int)(perpX * baseW);
     int by2 = cy - (int)(perpY * baseW);
-    
+
     u8g2.drawTriangle(bx1, by1, bx2, by2, ex, ey);
-    u8g2.drawDisc(cx, cy, 3);
+    u8g2.drawDisc(cx, cy, 2);
 
     char distBuf[16];
     if (dist < 10) snprintf(distBuf, sizeof(distBuf), "%.1f km", dist);
     else snprintf(distBuf, sizeof(distBuf), "%.0f km", dist);
     u8g2.setFont(u8g2_font_5x7_tr);
-    u8g2.drawStr(cx - (int)(strlen(distBuf) * 5) / 2, 95, distBuf);
+    u8g2.drawStr(cx - (int)(strlen(distBuf) * 5) / 2, 63, distBuf);
     u8g2.setFont(u8g2_font_6x10_tr);
 
     String cmt = foundP.pos.comment;
-    int x2 = 55;
-    for (uint8_t line = 0; line < 6 && cmt.length() > 0; line++) {
-        size_t segLen = (cmt.length() < 11) ? cmt.length() : 11;
+    int x2 = 44;
+    for (uint8_t line = 0; line < 4 && cmt.length() > 0; line++) {
+        size_t segLen = (cmt.length() < 12) ? cmt.length() : 12;
         String seg = cmt.substring(0, segLen);
-        u8g2.drawStr(x2, 35 + line * 12, seg.c_str());
+        u8g2.drawStr(x2, 28 + line * 11, seg.c_str());
         cmt = cmt.substring(segLen);
     }
 }
@@ -365,16 +366,15 @@ void triggerRxPacketFlash(const char* modeLabel, const String& packetStr) {
 
     if (loraOledMissing) return; // OLED takili degil - Wire/I2C'ye hic dokunma
     u8g2.clearBuffer();
-    u8g2.setFont(u8g2_font_7x14B_tf);
+    u8g2.setFont(u8g2_font_6x10_tr);
 
     String title = String(modeLabel) + " PAKET ALINDI";
     int x = (128 - u8g2.getStrWidth(title.c_str())) / 2;
     if (x < 0) x = 0;
-    u8g2.drawStr(x, 15, title.c_str());
-    u8g2.drawHLine(0, 18, 128);
+    u8g2.drawStr(x, 10, title.c_str());
+    u8g2.drawHLine(0, 12, 128);
 
-    drawWrappedText(0, 30, packetStr); // kendi fontunu (6x12) ayarlar
-    u8g2.setFont(u8g2_font_6x10_tr);
+    drawWrappedText(0, 24, packetStr); // kendi fontunu (6x12) ayarlar, kalan ~40px'e sigan kadari
 
     u8g2.sendBuffer();
 
@@ -384,21 +384,19 @@ void triggerRxPacketFlash(const char* modeLabel, const String& packetStr) {
 void drawSentMessageOled(const String& sender, const String& recipient, const String& msg) {
     if (loraOledMissing) return; // OLED takili degil - Wire/I2C'ye hic dokunma
     u8g2.clearBuffer();
-    u8g2.setFont(u8g2_font_7x14B_tf);
+    u8g2.setFont(u8g2_font_6x10_tr);
 
     int x = (128 - u8g2.getStrWidth("MESAJ ILETILDI")) / 2;
-    u8g2.drawStr(x, 15, "MESAJ ILETILDI");
-    u8g2.drawHLine(0, 18, 128);
+    u8g2.drawStr(x, 10, "MESAJ ILETILDI");
+    u8g2.drawHLine(0, 12, 128);
 
-    u8g2.setCursor(0, 32);
-    u8g2.print("Gond: "); u8g2.print(sender);
+    u8g2.setCursor(0, 24);
+    u8g2.print("G: "); u8g2.print(sender);
 
-    u8g2.setCursor(0, 46);
-    u8g2.print("Alan: "); u8g2.print(recipient);
+    u8g2.setCursor(0, 36);
+    u8g2.print("A: "); u8g2.print(recipient);
 
-    u8g2.setCursor(0, 60);
-    u8g2.print("Mesaj:");
-    drawWrappedText(0, 74, msg);
+    drawWrappedText(0, 48, msg); // kalan ~16px'e (48-64) sigan kadari
 
     u8g2.sendBuffer();
 

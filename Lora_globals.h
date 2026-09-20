@@ -144,10 +144,12 @@ extern volatile uint8_t lora_rx_history_count;
 #define EEPROM_ADDR_AP_PASS      (LORA_EEPROM_BASE + 0x209)  // 0x1F0 + 25 = 0x209
 
 /* ---- I2C / OLED ---- */
+// Fiziksel ekran: 1.3" 128x64 I2C OLED, SH1106 surucu (I2C yazma adresi 0x78 = 7-bit 0x3C -
+// AFSK tarafinin 1.3" ekraninda kullandigi surucuyle ayni, bkz. Afsk_display_ui.cpp).
 #define I2C_SDA 2
 #define I2C_SCL 3
 
-extern U8G2_SH1107_SEEED_128X128_F_HW_I2C u8g2;
+extern U8G2_SH1106_128X64_NONAME_F_HW_I2C u8g2;
 // OLED fiziksel olarak takili degilse (bkz. setupOled() - I2C bus'ta cihaz ACK vermezse)
 // true kalir ve updateOledDashboard()/drawSentMessageOled() sessizce hicbir sey yapmaz.
 // Boylece OLED'siz bir kartta (sadece SX1268 LoRa modulu takiliyken) boot sirasinda
