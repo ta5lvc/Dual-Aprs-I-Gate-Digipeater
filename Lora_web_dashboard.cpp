@@ -2,6 +2,19 @@
 #include <ArduinoJson.h>
 #include <Update.h>
 
+// DAR (narrow) extern: tek fiziksel WiFi radyosu SADECE AFSK'nin EEPROM alaninda
+// tuttugu bu degerlerle baglaniyor (bkz. network.cpp'deki connectWiFi() notu - LoRa
+// tarafi kendi WiFi.begin() cagirmiyor). LoRa'nin "/lora/config/wifi" sayfasi da
+// ARTIK kendi ayri (ve fiilen hicbir yerde okunmayan) WIFI1/WIFI2 EEPROM alanlari
+// yerine dogrudan bu GERCEK degiskenleri okuyup yaziyor - Afsk_globals.h'yi
+// TAMAMEN include etmiyoruz (EEPROM makro cakismasi kurali, bkz. ana .ino'daki not).
+extern String wifi_ssid;
+extern String wifi_pass;
+extern String wifi_gsm_ssid;
+extern String wifi_gsm_pass;
+extern int wifi_sel; // 0=Ev, 1=GSM - LoRa'nin kendi wifi_mode'uyla AYNI anlam
+extern void saveAfskWifiSettings();
+
 /* Ortak CSS - kart/rozet tasarim dili (referans: 1200Baud_AFSK_APRS_I_Gate_Stabil_v1.0.1
  * web_dashboard.cpp ile ayni tasarim dilinden, LoRa projesine uyarlanmis). */
 String dashboardCSS() {
@@ -168,11 +181,11 @@ void handleDashboardRoot() {
   char cs[EEPROM_LEN_CALLSIGN + 1] = {0};
   loraEepromReadStringSafe(EEPROM_ADDR_CALLSIGN, cs, EEPROM_LEN_CALLSIGN);
 
-  uint8_t mode = readWifiMode();
+  // NOT: wifi_sel (AFSK'nin gercek degiskeni) kullanilir, readWifiMode() (LoRa'nin
+  // kendi ayri/artik guncellenmeyen EEPROM_ADDR_WIFI_MODE alani) degil - bkz. dosya
+  // basindaki narrow extern notu.
+  uint8_t mode = (uint8_t)wifi_sel;
   uint8_t opMode = readOpMode();
-  char ssid[EEPROM_LEN_WIFI2 + 1] = {0};
-  loraEepromReadStringSafe(mode == 1 ? EEPROM_ADDR_WIFI2 : EEPROM_ADDR_WIFI1,
-                        ssid, mode == 1 ? EEPROM_LEN_WIFI2 : EEPROM_LEN_WIFI1);
 
   char server_[EEPROM_LEN_SERVER + 1] = {0};
   char portStr[EEPROM_LEN_PORT + 1]   = {0};
@@ -531,13 +544,10 @@ void handleConfigOpModeGet() {
 }
 
 void handleConfigWifiGet() {
-  uint8_t wMode = readWifiMode();
-  char ssidEv[EEPROM_LEN_WIFI1 + 1] = {0}, ssidGsm[EEPROM_LEN_WIFI2 + 1] = {0};
-  loraEepromReadStringSafe(EEPROM_ADDR_WIFI1, ssidEv, EEPROM_LEN_WIFI1);
-  loraEepromReadStringSafe(EEPROM_ADDR_WIFI2, ssidGsm, EEPROM_LEN_WIFI2);
-  char passEv[EEPROM_LEN_PASS1 + 1] = {0}, passGsm[EEPROM_LEN_PASS2 + 1] = {0};
-  loraEepromReadStringSafe(EEPROM_ADDR_PASS1, passEv, EEPROM_LEN_PASS1);
-  loraEepromReadStringSafe(EEPROM_ADDR_PASS2, passGsm, EEPROM_LEN_PASS2);
+  // NOT: Artik LoRa'nin kendi ayri WIFI1/WIFI2 EEPROM alanlari yerine, tek WiFi
+  // radyosunun GERCEKTEN kullandigi AFSK degiskenleri gosteriliyor/duzenleniyor
+  // (bkz. dosya basindaki narrow extern notu).
+  uint8_t wMode = (uint8_t)wifi_sel;
   char sIp[EEPROM_LEN_STATIC_IP + 1] = {0}, sGw[EEPROM_LEN_STATIC_GW + 1] = {0};
   char sSn[EEPROM_LEN_STATIC_SN + 1] = {0}, sDns[EEPROM_LEN_STATIC_DNS + 1] = {0};
   loraEepromReadStringSafe(EEPROM_ADDR_STATIC_IP, sIp, EEPROM_LEN_STATIC_IP);
@@ -558,17 +568,17 @@ void handleConfigWifiGet() {
 
   html += F("<form method='POST' action='/lora/config/wifi'><input type='hidden' name='mode' value='0'>"
             "<fieldset><legend>Ev WiFi</legend>");
-  html += "<label>SSID</label><input type='text' name='ssid' maxlength='25' value='" + loraHtmlAttrEscape(ssidEv) + "'>";
+  html += "<label>SSID</label><input type='text' name='ssid' maxlength='25' value='" + loraHtmlAttrEscape(wifi_ssid) + "'>";
   html += "<label>Sifre (bos birakilirsa degismez, en az 8 karakter)</label>"
-          "<div class='pwrap'><input type='password' id='pass_ev' name='pass' maxlength='25' value='" + loraHtmlAttrEscape(passEv) + "'>"
+          "<div class='pwrap'><input type='password' id='pass_ev' name='pass' maxlength='25' value='" + loraHtmlAttrEscape(wifi_pass) + "'>"
           "<button type='button' class='eyebtn' onclick=\"togglePass('pass_ev',this)\">\xF0\x9F\x91\x81</button></div>";
   html += F("<button class='btn blue' type='submit'>Ev WiFi Kaydet</button></fieldset></form>");
 
   html += F("<form method='POST' action='/lora/config/wifi'><input type='hidden' name='mode' value='1'>"
             "<fieldset><legend>GSM WiFi</legend>");
-  html += "<label>SSID</label><input type='text' name='ssid' maxlength='25' value='" + loraHtmlAttrEscape(ssidGsm) + "'>";
+  html += "<label>SSID</label><input type='text' name='ssid' maxlength='25' value='" + loraHtmlAttrEscape(wifi_gsm_ssid) + "'>";
   html += "<label>Sifre (bos birakilirsa degismez, en az 8 karakter)</label>"
-          "<div class='pwrap'><input type='password' id='pass_gsm' name='pass' maxlength='25' value='" + loraHtmlAttrEscape(passGsm) + "'>"
+          "<div class='pwrap'><input type='password' id='pass_gsm' name='pass' maxlength='25' value='" + loraHtmlAttrEscape(wifi_gsm_pass) + "'>"
           "<button type='button' class='eyebtn' onclick=\"togglePass('pass_gsm',this)\">\xF0\x9F\x91\x81</button></div>";
   html += F("<button class='btn blue' type='submit'>GSM WiFi Kaydet</button></fieldset></form>");
 
@@ -732,15 +742,16 @@ void handleConfigAprsisPost() {
 }
 
 void handleConfigWifiPost() {
+  // NOT: Artik LoRa'nin kendi ayri WIFI1/WIFI2 EEPROM alanlarina degil, tek WiFi
+  // radyosunun GERCEKTEN kullandigi AFSK degiskenlerine (wifi_ssid/wifi_pass/
+  // wifi_gsm_ssid/wifi_gsm_pass) yaziyor - bkz. dosya basindaki narrow extern notu.
   uint8_t wifiMode = (uint8_t)server.arg("mode").toInt();
   String ssid = server.arg("ssid"); ssid.trim();
   String pass = server.arg("pass");
 
   // Sifre alani bos birakilirsa mevcut sifre korunur - sadece SSID guncellenir.
-  uint16_t addrSsid = (wifiMode == 1) ? EEPROM_ADDR_WIFI2 : EEPROM_ADDR_WIFI1;
-  uint16_t addrPass = (wifiMode == 1) ? EEPROM_ADDR_PASS2 : EEPROM_ADDR_PASS1;
-  uint8_t lenSsid    = (wifiMode == 1) ? EEPROM_LEN_WIFI2 : EEPROM_LEN_WIFI1;
-  uint8_t lenPass    = (wifiMode == 1) ? EEPROM_LEN_PASS2 : EEPROM_LEN_PASS1;
+  uint8_t lenSsid = EEPROM_LEN_WIFI1;  // AFSK tarafinda da 25 (WIFI1/WIFI_GSM ayni uzunluk)
+  uint8_t lenPass = EEPROM_LEN_PASS1;  // AFSK tarafinda da 25 (PASS1/PASS_GSM ayni uzunluk)
 
   if (ssid.length() == 0 || ssid.length() > lenSsid ||
       (pass.length() > 0 && (pass.length() < 8 || pass.length() > lenPass))) {
@@ -749,11 +760,14 @@ void handleConfigWifiPost() {
     return;
   }
 
-  bool changed = loraEepromWriteStringSafe(addrSsid, ssid.c_str(), lenSsid);
-  if (pass.length() > 0) {
-    changed |= loraEepromWriteStringSafe(addrPass, pass.c_str(), lenPass);
+  if (wifiMode == 1) {
+    wifi_gsm_ssid = ssid;
+    if (pass.length() > 0) wifi_gsm_pass = pass;
+  } else {
+    wifi_ssid = ssid;
+    if (pass.length() > 0) wifi_pass = pass;
   }
-  if (changed) EEPROM.commit();
+  saveAfskWifiSettings();
 
   Serial.print(F("[Web] WiFi bilgileri kaydedildi ("));
   Serial.print(wifiMode == 1 ? "GSM" : "Ev");
@@ -763,14 +777,15 @@ void handleConfigWifiPost() {
 }
 
 void handleConfigWifiModePost() {
+  // NOT: Artik LoRa'nin kendi EEPROM_ADDR_WIFI_MODE (ham byte) alanina degil,
+  // tek WiFi radyosunun GERCEKTEN kullandigi AFSK'nin wifi_sel degiskenine
+  // yaziyor - bkz. dosya basindaki narrow extern notu.
   uint8_t wifiMode = (uint8_t)server.arg("mode").toInt();
   if (wifiMode > 1) {
     server.sendHeader("Location", "/lora/config/wifi?err=wifimode"); server.send(303); return;
   }
-  if (EEPROM.read(EEPROM_ADDR_WIFI_MODE) != wifiMode) {
-    EEPROM.write(EEPROM_ADDR_WIFI_MODE, wifiMode);
-    EEPROM.commit();
-  }
+  wifi_sel = wifiMode;
+  saveAfskWifiSettings();
 
   Serial.print(F("[Web] Aktif WiFi modu ayarlandi: "));
   Serial.println(wifiMode == 1 ? "GSM" : "Ev");
@@ -1036,16 +1051,14 @@ void handleApiBackup() {
   json += "  \"uptime\": \"" + loraGetUptimeString() + "\",\n";
   json += "  \"settings\": {\n";
   
-  // Ag
-  char w1[EEPROM_LEN_WIFI1+1]={0}; loraEepromReadStringSafe(EEPROM_ADDR_WIFI1, w1, EEPROM_LEN_WIFI1);
-  char p1[EEPROM_LEN_PASS1+1]={0}; loraEepromReadStringSafe(EEPROM_ADDR_PASS1, p1, EEPROM_LEN_PASS1);
-  char w2[EEPROM_LEN_WIFI2+1]={0}; loraEepromReadStringSafe(EEPROM_ADDR_WIFI2, w2, EEPROM_LEN_WIFI2);
-  char p2[EEPROM_LEN_PASS2+1]={0}; loraEepromReadStringSafe(EEPROM_ADDR_PASS2, p2, EEPROM_LEN_PASS2);
-  json += "    \"wifi_ssid\": \"" + loraHtmlAttrEscape(w1) + "\",\n";
-  json += "    \"wifi_pass\": \"" + loraHtmlAttrEscape(p1) + "\",\n";
-  json += "    \"wifi_gsm_ssid\": \"" + loraHtmlAttrEscape(w2) + "\",\n";
-  json += "    \"wifi_gsm_pass\": \"" + loraHtmlAttrEscape(p2) + "\",\n";
-  json += "    \"wifi_mode\": " + String(readWifiMode()) + ",\n";
+  // Ag: tek WiFi radyosunun GERCEKTEN kullandigi AFSK degiskenleri yedeklenir
+  // (bkz. dosya basindaki narrow extern notu), LoRa'nin kendi ayri/kullanilmayan
+  // WIFI1/WIFI2 EEPROM alanlari degil.
+  json += "    \"wifi_ssid\": \"" + loraHtmlAttrEscape(wifi_ssid) + "\",\n";
+  json += "    \"wifi_pass\": \"" + loraHtmlAttrEscape(wifi_pass) + "\",\n";
+  json += "    \"wifi_gsm_ssid\": \"" + loraHtmlAttrEscape(wifi_gsm_ssid) + "\",\n";
+  json += "    \"wifi_gsm_pass\": \"" + loraHtmlAttrEscape(wifi_gsm_pass) + "\",\n";
+  json += "    \"wifi_mode\": " + String(wifi_sel) + ",\n";
   
   char sip[EEPROM_LEN_STATIC_IP+1]={0}; loraEepromReadStringSafe(EEPROM_ADDR_STATIC_IP, sip, EEPROM_LEN_STATIC_IP);
   char sgw[EEPROM_LEN_STATIC_GW+1]={0}; loraEepromReadStringSafe(EEPROM_ADDR_STATIC_GW, sgw, EEPROM_LEN_STATIC_GW);
@@ -1137,12 +1150,14 @@ void handleApiRestore() {
     return body.substring(start, end).toInt();
   };
 
-  // String degiskenleri cek
-  String w1 = jsonStr("wifi_ssid"); loraEepromWriteStringSafe(EEPROM_ADDR_WIFI1, w1.c_str(), EEPROM_LEN_WIFI1);
-  String p1 = jsonStr("wifi_pass"); if(p1.length()>=8) loraEepromWriteStringSafe(EEPROM_ADDR_PASS1, p1.c_str(), EEPROM_LEN_PASS1);
-  String w2 = jsonStr("wifi_gsm_ssid"); loraEepromWriteStringSafe(EEPROM_ADDR_WIFI2, w2.c_str(), EEPROM_LEN_WIFI2);
-  String p2 = jsonStr("wifi_gsm_pass"); if(p2.length()>=8 || p2.length()==0) loraEepromWriteStringSafe(EEPROM_ADDR_PASS2, p2.c_str(), EEPROM_LEN_PASS2);
-  
+  // WiFi/GSM bilgileri: LoRa'nin kendi ayri (artik kullanilmayan) WIFI1/WIFI2 EEPROM
+  // alanlari yerine, tek WiFi radyosunun GERCEKTEN kullandigi AFSK degiskenlerine
+  // yazilir (bkz. dosya basindaki narrow extern notu ve saveAfskWifiSettings()).
+  String w1 = jsonStr("wifi_ssid"); if (w1.length() > 0) wifi_ssid = w1;
+  String p1 = jsonStr("wifi_pass"); if (p1.length() >= 8) wifi_pass = p1;
+  String w2 = jsonStr("wifi_gsm_ssid"); if (w2.length() > 0) wifi_gsm_ssid = w2;
+  String p2 = jsonStr("wifi_gsm_pass"); if (p2.length() >= 8 || p2.length() == 0) wifi_gsm_pass = p2;
+
   String sip = jsonStr("static_ip"); loraEepromWriteStringSafe(EEPROM_ADDR_STATIC_IP, sip.c_str(), EEPROM_LEN_STATIC_IP);
   String sgw = jsonStr("static_gw"); loraEepromWriteStringSafe(EEPROM_ADDR_STATIC_GW, sgw.c_str(), EEPROM_LEN_STATIC_GW);
   String ssn = jsonStr("static_sn"); if(ssn.length()==0) ssn="255.255.255.0"; loraEepromWriteStringSafe(EEPROM_ADDR_STATIC_SN, ssn.c_str(), EEPROM_LEN_STATIC_SN);
@@ -1166,11 +1181,14 @@ void handleApiRestore() {
   String appw = jsonStr("ap_pass"); if(appw.length()>=8) loraEepromWriteStringSafe(EEPROM_ADDR_AP_PASS, appw.c_str(), EEPROM_LEN_AP_PASS);
 
   // Integer degiskenleri cek
-  // NOT: wifi_mode / op_mode LORA_EEPROM'da ASCII string olarak degil HAM TEK BYTE
-  // olarak tutulur (bkz. readWifiMode()/readOpMode() - EEPROM.read ile dogrudan okur).
-  // loraEepromWriteStringSafe ile yazilirsa '0'/'1'/'2' karakterleri (0x30-0x32) yazilir,
-  // bu da okuma tarafinda taninmayip sessizce varsayilana (Ev / Ikisi de) duser.
-  EEPROM.write(EEPROM_ADDR_WIFI_MODE, (uint8_t)jsonInt("wifi_mode", 0));
+  // NOT: op_mode LORA_EEPROM'da ASCII string olarak degil HAM TEK BYTE olarak tutulur
+  // (bkz. readOpMode() - EEPROM.read ile dogrudan okur). loraEepromWriteStringSafe ile
+  // yazilirsa '0'/'1'/'2' karakterleri (0x30-0x32) yazilir, bu da okuma tarafinda
+  // taninmayip sessizce varsayilana (Ikisi de) duser.
+  // wifi_mode ise ARTIK LoRa'nin kendi EEPROM_ADDR_WIFI_MODE alanina degil, tek WiFi
+  // radyosunun GERCEKTEN kullandigi AFSK'nin wifi_sel degiskenine yazilir.
+  wifi_sel = jsonInt("wifi_mode", 0);
+  saveAfskWifiSettings();
   EEPROM.write(EEPROM_ADDR_OPMODE, (uint8_t)jsonInt("op_mode", 2));
   char buf[16];
   snprintf(buf, sizeof(buf), "%d", jsonInt("aprs_interval", 10)); loraEepromWriteStringSafe(EEPROM_ADDR_TIME, buf, EEPROM_LEN_TIME);

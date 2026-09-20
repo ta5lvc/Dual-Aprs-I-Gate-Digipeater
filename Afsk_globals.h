@@ -237,6 +237,11 @@ void displayTask(void *pvParameters);
 void eepromWriteStringSafe(uint16_t addr, const char* str, uint8_t maxLen);
 void eepromReadStringSafe(uint16_t addr, char* buffer, uint8_t maxLen);
 void loadFromEEPROM();
+// Bellekteki wifi_ssid/wifi_pass/wifi_gsm_ssid/wifi_gsm_pass/wifi_sel degerlerini
+// EEPROM'a yazar (bkz. eeprom_store.cpp) - LoRa'nin WiFi ayar sayfasi da bunu
+// dar/narrow extern ile cagirir, boylece iki alt sistem AYNI WiFi/GSM bilgisini
+// gorup degistirir (fiilen baglanti SADECE bu bilgiyi kullanir).
+void saveAfskWifiSettings();
 void saveMaxBurstIfNeeded();
 
 // web_dashboard.cpp

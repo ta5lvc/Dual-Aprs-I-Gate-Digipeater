@@ -36,6 +36,27 @@ static bool isPrintableAscii(const char* s) {
     return true;
 }
 
+// Su anda bellekteki wifi_ssid/wifi_pass/wifi_gsm_ssid/wifi_gsm_pass/wifi_sel
+// degerlerini AFSK'nin EEPROM alanina yazar. Ayni yazim bloğu AFSK'nin kendi
+// "/save" (rt=wifi) POST handler'inda ("Afsk_web_dashboard.cpp") zaten vardi;
+// tek WiFi radyosu SADECE bu alanlardan okunan bilgiyle baglaniyor (bkz.
+// network.cpp: LoRa tarafi kendi WiFi.begin() cagirmiyor). LoRa'nin web
+// arayuzundeki "/lora/config/wifi" sayfasi da ARTIK bu FONKSIYONU (dar/narrow
+// extern ile) cagirarak AYNI gercek WiFi/GSM bilgisini gosterip degistiriyor -
+// eskiden LoRa'nin kendi ayri (ve fiilen hicbir yerde okunmayan) EEPROM WIFI1/
+// WIFI2 alanlarini kullaniyordu, bu da kullaniciyi yaniltiyordu (orada girilen
+// bilgi hicbir zaman gercekte baglanmak icin kullanilmiyordu).
+void saveAfskWifiSettings() {
+    eepromWriteStringSafe(EEPROM_ADDR_WIFI1,    wifi_ssid.c_str(),     EEPROM_LEN_WIFI1);
+    eepromWriteStringSafe(EEPROM_ADDR_PASS1,    wifi_pass.c_str(),     EEPROM_LEN_PASS1);
+    eepromWriteStringSafe(EEPROM_ADDR_WIFI_GSM, wifi_gsm_ssid.c_str(), EEPROM_LEN_WIFI_GSM);
+    eepromWriteStringSafe(EEPROM_ADDR_PASS_GSM, wifi_gsm_pass.c_str(), EEPROM_LEN_PASS_GSM);
+    char buf[4];
+    snprintf(buf, sizeof(buf), "%d", wifi_sel);
+    eepromWriteStringSafe(EEPROM_ADDR_WIFI_SEL, buf, EEPROM_LEN_WIFI_SEL);
+    EEPROM.commit();
+}
+
 void loadFromEEPROM() {
     char buf[256];
 

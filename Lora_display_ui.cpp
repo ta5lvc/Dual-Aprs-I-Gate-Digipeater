@@ -133,16 +133,19 @@ void setupOled() {
     u8g2.clearBuffer();
 
     u8g2.setFont(u8g2_font_7x13B_tr);
-    int16_t x1 = (128 - u8g2.getStrWidth("LoRa APRS")) / 2;
-    u8g2.drawStr(x1, 16, "LoRa APRS");
-    u8g2.drawHLine(0, 20, 128);
+    int16_t x1 = (128 - u8g2.getStrWidth("Dual APRS I-Gate")) / 2;
+    u8g2.drawStr(x1, 11, "Dual APRS I-Gate");
+    u8g2.drawHLine(0, 14, 128);
 
     u8g2.setFont(u8g2_font_6x10_tr);
-    int16_t x2 = (128 - u8g2.getStrWidth("Smart I-Gate v1.0")) / 2;
-    u8g2.drawStr(x2, 38, "Smart I-Gate v1.0");
+    int16_t x2 = (128 - u8g2.getStrWidth("AFSK I-Gate")) / 2;
+    u8g2.drawStr(x2, 27, "AFSK I-Gate");
 
-    int16_t x3 = (128 - u8g2.getStrWidth("Baslatiliyor...")) / 2;
-    u8g2.drawStr(x3, 55, "Baslatiliyor...");
+    int16_t x3 = (128 - u8g2.getStrWidth("LoRa APRS I-Gate")) / 2;
+    u8g2.drawStr(x3, 40, "LoRa APRS I-Gate");
+
+    int16_t x4 = (128 - u8g2.getStrWidth("Baslatiliyor...")) / 2;
+    u8g2.drawStr(x4, 57, "Baslatiliyor...");
 
     u8g2.sendBuffer();
     delay(1500);
@@ -239,7 +242,11 @@ void loraDrawOledPageAfskCounters() {
 }
 
 void loraDrawOledPageLastPacket() {
-    loraDrawOledHeader("Son Paket");
+    if (lastOledPacketSource.length() > 0) {
+        loraDrawOledHeader(("Son Paket: " + lastOledPacketSource).c_str());
+    } else {
+        loraDrawOledHeader("Son Paket");
+    }
     if (lastOledPacketStr.length() == 0) {
         u8g2.drawStr(0, 35, "Henuz paket yok");
     } else {
@@ -363,6 +370,7 @@ void updateOledDashboard() {
 // koprusu, tam bu yuzden var).
 void triggerRxPacketFlash(const char* modeLabel, const String& packetStr) {
     lastOledPacketStr = packetStr;
+    lastOledPacketSource = modeLabel;
 
     if (loraOledMissing) return; // OLED takili degil - Wire/I2C'ye hic dokunma
     u8g2.clearBuffer();

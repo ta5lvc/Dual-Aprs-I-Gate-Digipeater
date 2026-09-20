@@ -23,6 +23,7 @@ U8G2_SH1106_128X64_NONAME_F_HW_I2C u8g2(U8G2_R0, /* reset=*/ U8X8_PIN_NONE, /* c
 bool loraOledMissing = false; // setupOled() I2C taramasinda cihaz bulunamazsa true olur
 unsigned long packetDisplayUntil = 0;
 String lastOledPacketStr = "";
+String lastOledPacketSource = ""; // "LoRa" veya "AFSK" - "Son Paket" sayfasinin basliginda gosterilir
 
 // AFSK paketi alindiginda (Core1/modemTask) PAYLASILAN OLED'e (Core0/loraTask) haber
 // vermek icin: Arduino String cross-core paylasimi guvenli degil (heap realloc riski),
