@@ -354,6 +354,33 @@ void updateOledDashboard() {
     u8g2.sendBuffer();
 }
 
+// LoRa veya AFSK'tan bir paket alindiginda cagirilir: paylasilan OLED'de kisa sureli
+// bir bildirim ekrani gosterir ("LoRa PAKET ALINDI" / "AFSK PAKET ALINDI" + paket icerigi)
+// ve rotasyondaki "Son Paket" sayfasinin (lastOledPacketStr) da guncel kalmasini saglar.
+// SADECE Core0 (loraTask) baglaminda cagrilmalidir - u8g2/I2C erisimi Core1 (AFSK modemTask,
+// gercek-zamanli ses decode) ile asla paylasilmamali (bkz. globals.cpp'deki afskRxDisplayPending
+// koprusu, tam bu yuzden var).
+void triggerRxPacketFlash(const char* modeLabel, const String& packetStr) {
+    lastOledPacketStr = packetStr;
+
+    if (loraOledMissing) return; // OLED takili degil - Wire/I2C'ye hic dokunma
+    u8g2.clearBuffer();
+    u8g2.setFont(u8g2_font_7x14B_tf);
+
+    String title = String(modeLabel) + " PAKET ALINDI";
+    int x = (128 - u8g2.getStrWidth(title.c_str())) / 2;
+    if (x < 0) x = 0;
+    u8g2.drawStr(x, 15, title.c_str());
+    u8g2.drawHLine(0, 18, 128);
+
+    drawWrappedText(0, 30, packetStr); // kendi fontunu (6x12) ayarlar
+    u8g2.setFont(u8g2_font_6x10_tr);
+
+    u8g2.sendBuffer();
+
+    packetDisplayUntil = millis() + 2000; // 2sn boyunca normal sayfa rotasyonu bu ekranin ustune yazmaz
+}
+
 void drawSentMessageOled(const String& sender, const String& recipient, const String& msg) {
     if (loraOledMissing) return; // OLED takili degil - Wire/I2C'ye hic dokunma
     u8g2.clearBuffer();

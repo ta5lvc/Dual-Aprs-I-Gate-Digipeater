@@ -15,7 +15,12 @@
 // --- DURUM LED'LERI ---
 #define RX_LED_PIN            15      // Gecerli paket alindiginda yanar (kisa sure)
 #define TX_LED_PIN            17      // RF verici (TX) aktifken yanar
-#define RX_LED_ON_MS          1500    // RX LED'in ne kadar sure yanik kalacagi (1.5 saniye)
+#define RX_LED_ON_MS          1500    // AFSK: gecerli paket alindiginda RX LED'in bir kez yanik kalacagi sure (1.5 saniye)
+
+// LoRa paketi alindiginda RX LED'i (GPIO15) AFSK'tan ayirt edilebilmesi icin
+// tek uzun yanma yerine kisa kisa BLINK_COUNT kez yanip sondurur.
+#define LORA_RX_LED_BLINK_COUNT  3     // Kac kez yanip sonecegi
+#define LORA_RX_LED_BLINK_MS     80    // Her yanma/sonme fazinin suresi
 
 
 // --- EKRAN SECIMI (Web arayuzunden ayarlanir) ---

@@ -51,9 +51,13 @@ void sendIGatePosition() {
   /* APRS POSITION PAKETI */
   char msgBuf[256];
 
-  // LoRa RF icin paket (TCPIP* path olmadan)
-  snprintf(msgBuf, sizeof(msgBuf), "%s>APLIFP:%s%s%s%s%s %s",
-           callsign.c_str(), tur.c_str(), lat.c_str(), tablo.c_str(), lonStr.c_str(), icon.c_str(), comment.c_str());
+  // LoRa RF icin paket (TCPIP* path olmadan). I-Gate aktifken (Sadece I-Gate / I-Gate+Digi)
+  // ayni bilgi zaten APRS-IS'e dogrudan TCP ile gonderiliyor - RF'ten duyan BASKA bir
+  // i-gate'in bu paketi tekrar internete gate etmesini (cift kayit/duplicate) engellemek
+  // icin path'e NOGATE eklenir. Sadece Digipeat modunda (APRS-IS baglantisi yok) gerek yok.
+  String rfPathSuffix = (readOpMode() == 1) ? "" : ",NOGATE";
+  snprintf(msgBuf, sizeof(msgBuf), "%s>APLIFP%s:%s%s%s%s%s %s",
+           callsign.c_str(), rfPathSuffix.c_str(), tur.c_str(), lat.c_str(), tablo.c_str(), lonStr.c_str(), icon.c_str(), comment.c_str());
   String msgRF = msgBuf;
 
   // APRS-IS icin paket (TCPIP* path ile)
@@ -109,9 +113,10 @@ void sendIGateStatus() {
   /* APRS STATUS PAKETI (uptime en sonda) */
   char packetBuf[256];
 
-  // LoRa RF icin paket (TCPIP* path olmadan)
-  snprintf(packetBuf, sizeof(packetBuf), "%s>APLIFP:>%s RX:%d TX:%d DG:%d CN:%d UP:%s",
-           callsign.c_str(), statu.c_str(), loraRxCount, loraTxCount, loraDigipeatCount, connCount, uptimeStr.c_str());
+  // LoRa RF icin paket (TCPIP* path olmadan). Ayni NOGATE mantigi (bkz. sendIGatePosition()).
+  String rfPathSuffix = (readOpMode() == 1) ? "" : ",NOGATE";
+  snprintf(packetBuf, sizeof(packetBuf), "%s>APLIFP%s:>%s RX:%d TX:%d DG:%d CN:%d UP:%s",
+           callsign.c_str(), rfPathSuffix.c_str(), statu.c_str(), loraRxCount, loraTxCount, loraDigipeatCount, connCount, uptimeStr.c_str());
   String packetRF = packetBuf;
 
   // APRS-IS icin paket (TCPIP* path ile)
@@ -192,9 +197,10 @@ void sendTelemetry() {
 
   char msgBuf[256];
 
-  // LoRa RF icin paket (TCPIP* path olmadan)
-  snprintf(msgBuf, sizeof(msgBuf), "%s>APLIFP:T#%03u,%d,%d,%d,%d,%d,00000000",
-           callsign.c_str(), telemetrySeq, loraTxCount, loraRxCount, loraDigipeatCount, connCount, vbatCenti);
+  // LoRa RF icin paket (TCPIP* path olmadan). Ayni NOGATE mantigi (bkz. sendIGatePosition()).
+  String rfPathSuffix = (readOpMode() == 1) ? "" : ",NOGATE";
+  snprintf(msgBuf, sizeof(msgBuf), "%s>APLIFP%s:T#%03u,%d,%d,%d,%d,%d,00000000",
+           callsign.c_str(), rfPathSuffix.c_str(), telemetrySeq, loraTxCount, loraRxCount, loraDigipeatCount, connCount, vbatCenti);
   String telRF = msgBuf;
 
   // APRS-IS icin paket (TCPIP* path ile)
@@ -333,6 +339,7 @@ void processLoRaPacket() {
 
 
   loraRxCount++;
+  triggerLoraRxLedBlink(); // RX LED (GPIO15): 3 kez kisa kisa yanip soner (AFSK'tan ayirt edilsin diye)
 
   float rssi = Lora_Module.getRSSI();
   float snr = Lora_Module.getSNR();
@@ -404,9 +411,11 @@ void processLoRaPacket() {
     slot.snr  = snr;
     lora_rx_history_index = (lora_rx_history_index + 1) % LORA_HISTORY_SIZE;
     if (lora_rx_history_count < LORA_HISTORY_SIZE) lora_rx_history_count++;
-    
-    lastOledPacketStr = packet;
   }
+
+  // Paylasilan OLED'de kisa sureli "LoRa PAKET ALINDI" bildirimi (processLoRaPacket()
+  // Core0/loraTask baglaminda calisir, u8g2/I2C erisimi burada guvenli).
+  triggerRxPacketFlash("LoRa", packet);
 
   digitalWrite(Lora_Tx_Pin, LOW);
   digitalWrite(Lora_Rx_Pin, HIGH);

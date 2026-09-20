@@ -156,6 +156,10 @@ extern bool loraOledMissing;
 extern unsigned long packetDisplayUntil;
 extern String lastOledPacketStr;
 
+// AFSK RX -> paylasilan OLED bildirim koprusu (bkz. globals.cpp tanimindaki not).
+extern volatile bool afskRxDisplayPending;
+extern char afskRxDisplayBuf[220];
+
 /* ---- LoRa pin tanimlari ---- */
 #define Lora_Tx_Pin 42  //ok
 #define Lora_Rx_Pin 14  //ok
@@ -267,6 +271,11 @@ void processLoRaPacket();
 void tryDigipeat(const String& packet);
 void handleIGateTx();
 
+// RX LED (GPIO15) - LoRa paketi alindiginda AFSK'tan ayirt edilebilmesi icin
+// tek uzun yanma yerine kisa kisa birkac kez yanip soner (bkz. ana .ino).
+void triggerLoraRxLedBlink();
+void serviceLoraRxLedBlink();
+
 /* ---- web_dashboard.cpp ---- */
 String dashboardCSS();
 String loraNavBar(const char* active);
@@ -302,6 +311,10 @@ void handleFirmwareUpload();
 void setupOled();
 void updateOledDashboard();
 void drawSentMessageOled();
+// Paylasilan OLED'de kisa sureli "... PAKET ALINDI" bildirimi gosterir (LoRa ve AFSK
+// RX'i icin ortak) ve "Son Paket" rotasyon sayfasinin (lastOledPacketStr) da bu paketi
+// yansitmasini saglar. modeLabel orn. "LoRa" veya "AFSK".
+void triggerRxPacketFlash(const char* modeLabel, const String& packetStr);
 
 /* ---- ota.cpp ---- */
 void startOTAMode();

@@ -11,6 +11,13 @@ void ax25crcBit(uint16_t lsb_int);
 void ax25sendHeader(void);
 void ax25sendFooter(void);
 
+// DAR (narrow) extern: LoRa/AFSK paylasilan fiziksel OLED'e paket alindi bildirimi
+// koprusu (bkz. globals.cpp'deki tanim/aciklama). Lora_globals.h'yi TAMAMEN include
+// etmiyoruz (EEPROM makro cakismasi kurali, bkz. ana .ino'daki not) - sadece bu iki
+// sembole gercek tanimlariyla (globals.cpp) linker seviyesinde baglanan dar bildirim.
+extern volatile bool afskRxDisplayPending;
+extern char afskRxDisplayBuf[220];
+
 // ============================================================
 // SINE TABLE + MODEM ISR/TASK ICI DURUM (bu dosyaya ozel)
 // ============================================================
@@ -899,6 +906,13 @@ void process_ax25_frame(uint8_t* frame, uint16_t len, bool ai_saved) {
     full_packet += payload;
     Serial.println("[RX] " + full_packet);
     rxCount++;
+
+    // Paylasilan OLED'e (Core0/loraTask) bildirim: burada (Core1/modemTask, gercek-zamanli
+    // ses decode) DOGRUDAN u8g2/I2C erismek YASAK - onun yerine sabit buffer'a yazip
+    // bayragi kaldiriyoruz, gercek cizim loraLoop() icinde (Core0) yapilir.
+    strncpy(afskRxDisplayBuf, full_packet.c_str(), sizeof(afskRxDisplayBuf) - 1);
+    afskRxDisplayBuf[sizeof(afskRxDisplayBuf) - 1] = '\0';
+    afskRxDisplayPending = true;
 
     // Kara liste kontrolu: buradaki cagri isaretlerinden gelen paketler ne gate ne digipeat edilir.
     bool isBlacklistedSrc = isBlacklisted(src);

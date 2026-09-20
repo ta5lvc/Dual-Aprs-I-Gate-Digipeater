@@ -24,6 +24,14 @@ bool loraOledMissing = false; // setupOled() I2C taramasinda cihaz bulunamazsa t
 unsigned long packetDisplayUntil = 0;
 String lastOledPacketStr = "";
 
+// AFSK paketi alindiginda (Core1/modemTask) PAYLASILAN OLED'e (Core0/loraTask) haber
+// vermek icin: Arduino String cross-core paylasimi guvenli degil (heap realloc riski),
+// bu yuzden sabit boyutlu buffer + "veri yazildi" bayragi kullanilir. Core1 ONCE buffer'i
+// yazar, SONRA bayragi true yapar; Core0 bayragi gorunce buffer'i okuyup false'a ceker -
+// tek yazici/tek okuyucu oldugu icin bu sira ekstra kilide gerek birakmaz.
+volatile bool afskRxDisplayPending = false;
+char afskRxDisplayBuf[220] = {0};
+
 /*I-Gate TX Periyodu*/
 unsigned long lastIGateSend = 0;
 int loraRxCount = 0;

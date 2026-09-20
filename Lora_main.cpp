@@ -221,6 +221,13 @@ void loraLoop() {
     handleIGateTx();
   }
 
+  // AFSK'tan (Core1/modemTask) gelen "paket alindi" bildirimini burada (Core0/loraTask)
+  // isle - paylasilan OLED'e (I2C) yalniz buradan dokunulur (bkz. afsk_modem.cpp'deki not).
+  if (afskRxDisplayPending) {
+    afskRxDisplayPending = false;
+    triggerRxPacketFlash("AFSK", String(afskRxDisplayBuf));
+  }
+
   // APRS-IS'den gelen satirlari oku ve isle. lora_enabled=false iken aprsClient
   // zaten hic baglanmadigindan (connectAprsIs() cagrilmadi) bu blok dogal olarak
   // hicbir sey yapmaz - yine de acikca kontrol ederek niyeti nettir.
