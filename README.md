@@ -3,9 +3,9 @@
 ![Ön](images/DualOn.png)
 ![Arka](images/DualArka.png)
 ![Şematik](images/Schematic.png)
-![Back](images/Back.png)
-![Front](images/Front.png)
-![Front1](images/Front1.png)
+![Back](images/Back.jpeg)
+![Front](images/Front.jpeg)
+![Front1](images/Front1.jpeg)
 # DUAL APRS I-Gate / Digipeater — Proje Notu
 
 (ESP32-S3, AFSK 1200 Baud + LoRa APRS, tek kart üzerinde birleşik firmware)
