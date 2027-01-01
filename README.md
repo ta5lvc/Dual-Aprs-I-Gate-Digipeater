@@ -6,7 +6,7 @@
 ![Back](images/Back.jpeg)
 ![Front](images/Front.jpeg)
 ![Front1](images/Front1.jpeg)
-![Dashboard AFSK](images/Dashboard AFSK.png)
+![Dashboard_AFSK](images/Dashboard_AFSK.png)
 # DUAL APRS I-Gate / Digipeater — Proje Notu
 
 (ESP32-S3, AFSK 1200 Baud + LoRa APRS, tek kart üzerinde birleşik firmware)
