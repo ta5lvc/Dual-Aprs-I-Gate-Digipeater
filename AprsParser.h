@@ -23,6 +23,8 @@ struct Position {
   String comment;
   String timestamp;
   bool compressed = false;
+  String objectName;
+  bool objectKilled = false;
 };
 
 struct Message {
@@ -260,12 +262,19 @@ inline bool parseTelemetry(const String &info, Telemetry &t) {
 
 // === Objects and Items ===
 inline bool parseObject(const String &info, Position &posOut) {
-  if (info.length() < 20 || info.charAt(0) != ';') return false;
-  // Format: ;OBJECTname*DDHHMMhLLLL.LLn/YYYYY.YYwS
-  // Just use uncompressed logic on the part after name
-  int star = info.indexOf('*');
-  if (star < 0) return false;
-  return parseUncompressedPosition(info.substring(star + 1), posOut);
+  // Format: ;NAMEabcdefghi*DDHHMMzLLLL.LLn/YYYYY.YYwS...  (name is exactly 9 chars)
+  // The 10th char after ';' is the live/killed marker: '*' = live, '_' = killed.
+  if (info.length() < 11 || info.charAt(0) != ';') return false;
+
+  posOut.objectName = info.substring(1, 10);
+  posOut.objectName.trim();
+
+  char marker = info.charAt(10);
+  if (marker == '*') posOut.objectKilled = false;
+  else if (marker == '_') posOut.objectKilled = true;
+  else return false;
+
+  return parseUncompressedPosition(info.substring(11), posOut);
 }
 
 inline bool parseItem(const String &info, Position &posOut) {
@@ -289,19 +298,119 @@ inline bool parseWeather(const String &info, Weather &w) {
   return false;
 }
 
-// === Mic-E (detection) ===
+// === Mic-E ===
+// Mic-E karakter->rakam tablosu: standart APRS101 spec'teki Mic-E kodlamasi, Dire Wolf
+// projesinin decode_aprs.c::mic_e_digit() fonksiyonuyla BIREBIR dogrulanmistir, afsk
+// tarafindaki (gps_aprs_math.cpp) microEDigitValue ile AYNI tablo. '0'-'9' duz rakam,
+// 'A'-'J' ve 'P'-'Y' de AYNI rakami (0-9) temsil eder (farklari SADECE mesaj tipi/N-S-E-W
+// bayraklarindadir). 'K'/'L'/'Z' bosluk/ambiguity anlamina gelir, digit degeri 0 sayilir.
+static int loraMicEDigitValue(char c) {
+  if (c >= '0' && c <= '9') return c - '0';
+  if (c >= 'A' && c <= 'J') return c - 'A';
+  if (c >= 'P' && c <= 'Y') return c - 'P';
+  return 0; // K, L, Z ve gecersiz karakterler
+}
+
+// Mic-E (DTI ' veya `) paketini ayristirir - standart text/compressed formatlardan TAMAMEN
+// FARKLI bir kodlama kullanir: ENLEM hedef cagri isareti alaninda (6 bayt, yukaridaki ozel
+// karakter tablosuyla), BOYLAM ise bilgi alaninin DTI'dan sonraki ilk 3 baytinda HAM
+// (yazdirilamayan karakterler dahil) bayt degerleriyle kodludur. Algoritma, AFSK tarafindaki
+// (gps_aprs_math.cpp) parseMicEPosition() ile AYNI, Dire Wolf'un aprs_mic_e() fonksiyonuyla
+// (APRS101 spec Mic-E bolumu) dogrulanmis araliklari kullanir - LoRa paketleri AX.25 HDLC
+// uzerinden DEGIL duz TNC2 metni olarak geldigi icin burada AFSK'daki gibi bit-kaydirma
+// (>>1) GEREKMEZ, h.to zaten ham/duz ASCII.
+//
+// ESKIDEN: bu fonksiyon sadece "Mic-E gibi duruyor" tespiti yapiyordu (h.to'nun "AP"/"SPC"
+// ile baslamasi + info[0]>=0x1C), out.pos ASLA doldurulmuyordu (out.valid=true satiri
+// yorum satirindaydi) - bu yuzden Mic-E (coğu arac/el tipi tracker'in KULLANDIGI format)
+// gonderen istasyonlarin konumu/sembolu HICBIR ZAMAN pusula kartina yansimiyordu; pusula
+// bunun yerine lora_rx_history'de bulunan bir SONRAKI (eski/farkli) gecerli-pozisyonlu
+// paketi gosteriyordu - kullanicinin bildirdigi "yanlis ikon/istasyon gorunuyor" sikayeti.
 inline bool parseMicE(const Header &h, Position &out) {
-  // Mic-E is encoded in the destination callsign and info field.
-  // This is very complex to decode fully without a large table.
-  // For now, we detect it by 'to' field starting with 'AP' or 'SPC' 
-  // and info field containing binary data.
-  if (h.to.startsWith("AP") || h.to.startsWith("SPC")) {
-     if (h.info.length() > 0 && (uint8_t)h.info.charAt(0) >= 0x1C) {
-        // out.valid = true; // Mark as valid if we want to gate it raw
-        return true;
-     }
+  if (h.info.length() < 9) return false;
+  char dti = h.info.charAt(0);
+  if (dti != '\'' && dti != '`') return false;
+  if (h.to.length() < 6) return false;
+
+  String destField = h.to.substring(0, 6);
+  destField.toUpperCase();
+
+  // --- ENLEM: 6 hedef karakterinden DDMM.hh (derece + dakika.yuzde-dakika) ---
+  int d0 = loraMicEDigitValue(destField[0]);
+  int d1 = loraMicEDigitValue(destField[1]);
+  int d2 = loraMicEDigitValue(destField[2]);
+  int d3 = loraMicEDigitValue(destField[3]);
+  int d4 = loraMicEDigitValue(destField[4]);
+  int d5 = loraMicEDigitValue(destField[5]);
+  float lat = d0 * 10 + d1 + (d2 * 1000 + d3 * 100 + d4 * 10 + d5) / 6000.0f;
+
+  // 4./5./6. hedef karakterleri AYRICA (digit degerinden BAGIMSIZ, ham karakter araligina
+  // gore) K/G (N/S), boylam-100-ofset ve D/B (E/W) bayraklarini tasir.
+  char c3 = destField[3], c4 = destField[4], c5 = destField[5];
+  bool south     = (c3 >= '0' && c3 <= '9') || c3 == 'L';
+  bool lonOffset = (c4 >= 'P' && c4 <= 'Z');
+  bool west      = (c5 >= 'P' && c5 <= 'Z');
+  if (south) lat = -lat;
+
+  // --- BOYLAM: info[1..3] ham bayt degerleri (yazdirilamayan karakterler de dahil) ---
+  uint8_t lonDegByte = (uint8_t)h.info.charAt(1);
+  float lonDeg;
+  if (lonOffset && lonDegByte >= 118 && lonDegByte <= 127) {
+    lonDeg = lonDegByte - 118;
+  } else if (!lonOffset && lonDegByte >= 38 && lonDegByte <= 127) {
+    lonDeg = (lonDegByte - 38) + 10;
+  } else if (lonOffset && lonDegByte >= 108 && lonDegByte <= 117) {
+    lonDeg = (lonDegByte - 108) + 100;
+  } else if (lonOffset && lonDegByte >= 38 && lonDegByte <= 107) {
+    lonDeg = (lonDegByte - 38) + 110;
+  } else {
+    return false; // gecersiz boylam derecesi baytı - paket bozuk
   }
-  return false;
+
+  uint8_t lonMinByte = (uint8_t)h.info.charAt(2);
+  float lonMin;
+  if (lonMinByte >= 88 && lonMinByte <= 97) {
+    lonMin = (lonMinByte - 88) / 60.0f;
+  } else if (lonMinByte >= 38 && lonMinByte <= 87) {
+    lonMin = ((lonMinByte - 38) + 10) / 60.0f;
+  } else {
+    return false;
+  }
+
+  uint8_t lonHunByte = (uint8_t)h.info.charAt(3);
+  if (lonHunByte < 28 || lonHunByte > 127) return false;
+  float lonHun = (lonHunByte - 28) / 6000.0f;
+
+  float lon = lonDeg + lonMin + lonHun;
+  if (west) lon = -lon;
+
+  // --- SEMBOL: Mic-E struct'inda SIRA TERS - diger formatlarda "tablo,kod" sirasiyla
+  // yazilirken (orn. "/>"), Mic-E'de bayt dizilimi ONCE kod SONRA tablo'dur. ---
+  out.symbol = h.info.charAt(7);
+  out.symbolTable = h.info.charAt(8);
+  out.lat = lat;
+  out.lon = lon;
+  out.compressed = false;
+  if (h.info.length() > 9) {
+    String rawComment = h.info.substring(9);
+    // Mic-E irtifa eki: yorumun TAM BASINDA, APRS101 spec'teki 3 base-91 bayt (irtifa+10000,
+    // metre) + sonlandirici '}' bulunabilir (Dire Wolf decode_aprs.c altitude mantigiyla
+    // ayni kural). Bu 4 bayt GERCEK/okunabilir yorum metninin PARCASI DEGILDIR - yanlislikla
+    // "4#}439.275MHz..." gibi gosterilmemesi icin, 4. bayt '}' ve ondan ONCEKI 3 bayt
+    // yazdirilabilir base-91 araliginda (33-126) ise bu 4 bayt atilir, geriye SADECE
+    // '}'den SONRAKI serbest metin yorum olarak birakilir.
+    if (rawComment.length() >= 4 && rawComment.charAt(3) == '}') {
+      uint8_t a0 = (uint8_t)rawComment.charAt(0);
+      uint8_t a1 = (uint8_t)rawComment.charAt(1);
+      uint8_t a2 = (uint8_t)rawComment.charAt(2);
+      if (a0 >= 33 && a0 <= 126 && a1 >= 33 && a1 <= 126 && a2 >= 33 && a2 <= 126) {
+        rawComment.remove(0, 4);
+      }
+    }
+    out.comment = trimStr(rawComment);
+  }
+  out.valid = true;
+  return true;
 }
 
 // === Main parser entry ===
@@ -337,6 +446,21 @@ inline ParsedAPRS parseAPRS(const String &pkt) {
     }
     if (parseUncompressedPosition(info, out.pos)) {
       out.type = "position";
+      out.ok = true;
+      return out;
+    }
+  }
+
+  // Mic-E (DTI ' veya `) - BILEREK Weather/diger "catch-all" kontrollerden ONCE yapilir:
+  // parseWeather() asagida bilgi alaninda herhangi bir yerde 'c'/'s'/'b' karakteri gecen
+  // HER SEYI (>=10 bayt ise) hava durumu sayar - Mic-E'nin rastgele ikili baytlari neredeyse
+  // her zaman bu karakterlerden birini icerir ve Mic-E paketi parseMicE'ye hic ulasamadan
+  // yanlislikla "weather" tipine kapilirdi (pos hicbir zaman doldurulmazdi). Position DTI'leri
+  // (!/=/@/) zaten yukarida ayristirildigi icin, ' ve ` burada kontrol edilmesi gereken TEK
+  // pozisyon-tasiyan DTI turudur.
+  if (c == '\'' || c == '`') {
+    if (parseMicE(h, out.pos)) {
+      out.type = "mic-e";
       out.ok = true;
       return out;
     }
@@ -422,16 +546,10 @@ inline ParsedAPRS parseAPRS(const String &pkt) {
     }
   }
 
-  // Weather (can be combined with position)
+  // Weather (can be combined with position) - Mic-E YUKARIDA (Position bloğundan hemen
+  // sonra) zaten elendi, buraya ulasan hicbir sey Mic-E olamaz.
   if (parseWeather(info, out.weather)) {
     out.type = "weather";
-    out.ok = true;
-    return out;
-  }
-  
-  // Mic-E
-  if (parseMicE(h, out.pos)) {
-    out.type = "mic-e";
     out.ok = true;
     return out;
   }

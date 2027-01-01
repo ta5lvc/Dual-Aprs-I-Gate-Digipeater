@@ -9,6 +9,7 @@
 #include <WiFiClient.h>
 #include <Wire.h>
 #include <U8g2lib.h>
+#include <atomic>
 
 /* AprsParser.h burada DAHIL EDILMIYOR: icindeki fonksiyonlar (parseAPRS vb.)
  * "inline" olmadan header'da tanimlanmis - globals.h'yi include eden her .cpp
@@ -143,13 +144,47 @@ extern volatile uint8_t lora_rx_history_count;
 #define EEPROM_LEN_AP_PASS       25
 #define EEPROM_ADDR_AP_PASS      (LORA_EEPROM_BASE + 0x209)  // 0x1F0 + 25 = 0x209
 
+/* ---- OLED PANEL TIPI (1.3" SH1106 / 0.96" SSD1306) ---- */
+// AFSK'nin Ayarlar->Ekran sayfasindan secilir, config.h'deki AYNI SAYISAL DEGERE sahip
+// LORA_OLED_TYPE_EEPROM_ADDR uzerinden dogrudan EEPROM.read()/write() ile yazilir (bkz. o
+// dosyadaki not - iki header ayni ceviri biriminde bulusamadigi icin deger elle kopyalandi).
+// setupOled() bu deger dogrultusunda dogru U8G2 alt sinifini (SH1106 veya SSD1306) olusturur.
+#define EEPROM_LEN_OLED_TYPE 1
+#define EEPROM_ADDR_OLED_TYPE (EEPROM_ADDR_AP_PASS + EEPROM_LEN_AP_PASS)  // 0x209+25 = 0x222 (LORA_EEPROM_BASE+0x222 = 0x6D2)
+#define OLED_TYPE_SH1106_13   0  // 1.3" 128x64, SH1106 kontrolcu (varsayilan)
+#define OLED_TYPE_SSD1306_096 1  // 0.96" 128x64, SSD1306 kontrolcu
+
+// KORUMA: config.h bu adresi (iki header ayni ceviri biriminde bulusamadigindan) 0x6D2
+// olarak LORA_OLED_TYPE_EEPROM_ADDR'a ELLE KOPYALAMIS durumda. Yukaridaki zincirdeki
+// herhangi bir alan (orn. AP_SSID/AP_PASS) buyur/kucultulurse bu deger sessizce kayar
+// ve config.h/AFSK dashboard'u yanlis EEPROM baytini okur/yazar hale gelir (orn. "OLED
+// tipi degistirilemiyor" gibi tanisi zor bir hataya yol acar). Bu assert kaymayi
+// derleme zamaninda yakalar.
+static_assert(EEPROM_ADDR_OLED_TYPE == 0x6D2,
+              "EEPROM_ADDR_OLED_TYPE kaydi! config.h'deki LORA_OLED_TYPE_EEPROM_ADDR degerini de guncelleyin.");
+
+/* ---- LoRa TX Gucu / Akim Siniri (web Ayarlar->LoRa sayfasindaki acilir listeler) ----
+ * TXPOWER: SX1268'in izin verdigi -9..22 dBm araliginda ("%d" ile yazilir, 3 karakter
+ * "-9".."22" icin yeterli). OCP (over-current protection / akim siniri): RadioLib'in
+ * setCurrentLimit() ile 0..140 mA araliginda 2.5 mA adimlarla ayarlanabilir donanim
+ * siniri - acilir liste 140 mA'i asmayacak secenekler sunar. Her iki alan da bos/gecersiz
+ * ise lora_radio.cpp varsayilana (22 dBm / 140 mA) duser. */
+#define EEPROM_LEN_TXPOWER      3
+#define EEPROM_ADDR_TXPOWER     (EEPROM_ADDR_OLED_TYPE + EEPROM_LEN_OLED_TYPE)
+#define EEPROM_LEN_OCP           3
+#define EEPROM_ADDR_OCP         (EEPROM_ADDR_TXPOWER + EEPROM_LEN_TXPOWER)
+
 /* ---- I2C / OLED ---- */
-// Fiziksel ekran: 1.3" 128x64 I2C OLED, SH1106 surucu (I2C yazma adresi 0x78 = 7-bit 0x3C -
-// AFSK tarafinin 1.3" ekraninda kullandigi surucuyle ayni, bkz. Afsk_display_ui.cpp).
+// Fiziksel ekran: 128x64 I2C OLED - 1.3" (SH1106) veya 0.96" (SSD1306), yukaridaki
+// EEPROM_ADDR_OLED_TYPE ayarina gore setupOled() icinde dinamik olarak olusturulur.
 #define I2C_SDA 3
 #define I2C_SCL 2
 
-extern U8G2_SH1106_128X64_NONAME_F_HW_I2C u8g2;
+// U8G2 taban sinif isaretcisi: setupOled() icinde secilen panele gore ya
+// U8G2_SH1106_128X64_NONAME_F_HW_I2C ya da U8G2_SSD1306_128X64_NONAME_F_HW_I2C olarak
+// 'new' ile olusturulur (AFSK'nin eski bagimsiz ekran surucusundeki ayni desen, bkz.
+// silinen Afsk_display_ui.cpp koduna dair not).
+extern U8G2 *u8g2;
 // OLED fiziksel olarak takili degilse (bkz. setupOled() - I2C bus'ta cihaz ACK vermezse)
 // true kalir ve updateOledDashboard()/drawSentMessageOled() sessizce hicbir sey yapmaz.
 // Boylece OLED'siz bir kartta (sadece SX1268 LoRa modulu takiliyken) boot sirasinda
@@ -160,8 +195,32 @@ extern String lastOledPacketStr;
 extern String lastOledPacketSource;
 
 // AFSK RX -> paylasilan OLED bildirim koprusu (bkz. globals.cpp tanimindaki not).
-extern volatile bool afskRxDisplayPending;
+extern std::atomic<bool> afskRxDisplayPending;
 extern char afskRxDisplayBuf[220];
+
+// Web "Paket Alma PEAK Ayar" karti -> paylasilan OLED bildirim koprusu (bkz. globals.cpp
+// tanimindaki not). triggerPeakAdjustOverlay() tanimi Lora_display_ui.cpp'de.
+extern std::atomic<bool> afskPeakAdjustRequested;
+void triggerPeakAdjustOverlay();
+
+// Web "yeniden baslat" komutu -> paylasilan OLED bildirim koprusu (bkz. globals.cpp
+// tanimindaki not). loraShowRebootingScreen() tanimi Lora_display_ui.cpp'de.
+extern std::atomic<bool> rebootDisplayRequested;
+void loraShowRebootingScreen();
+
+// Web "LoRa Test Paketi Gonder" dugmesi -> loraTask kopru ucgeni (bkz. globals.cpp'deki
+// detayli not). loraTestTxRequested: web tarafindan set edilir, loraLoop() gorup
+// sendLoraTestPacket()'i cagirir. loraTestTxBusy: istek islenene kadar true kalir, web
+// handler'i butona art arda tiklanmasina karsi bunu kontrol eder. loraTestTxResult:
+// 0=henuz yok, 1=basarili, -1=basarisiz.
+extern std::atomic<bool> loraTestTxRequested;
+extern std::atomic<bool> loraTestTxBusy;
+extern std::atomic<int8_t> loraTestTxResult;
+
+// AFSK OTA yukleme durumu (bkz. globals.cpp tanimindaki not) - loraTask bu bayragi
+// gorunce OTA suresince kendi agir periyodik islerini duraklatir.
+extern volatile bool ota_in_progress;
+extern uint32_t otaStartMillis;
 
 /* ---- LoRa pin tanimlari ---- */
 #define Lora_Tx_Pin 42  //ok
@@ -176,6 +235,14 @@ extern char afskRxDisplayBuf[220];
 
 /* Batarya Voltaj Olcumu (Telemetri) */
 #define VBAT_ADC_PIN 1
+
+/* Ekran Secimi (config.h ile uyumlu olmasi icin kopyasi) */
+#define DISPLAY_NONE     0
+#define DISPLAY_OLED     1
+#define DISPLAY_NEXTION  2
+#define DISPLAY_OLED_096 3  // 0.96" SSD1306 (1 = 1.3" SH1106/SH1106G)
+
+extern int display_type;
 
 /* ---- Paylasilan global degiskenler (tanimlari globals.cpp'de) ---- */
 extern const char* ota_ssid;
@@ -224,9 +291,25 @@ extern uint32_t otaLastActivityMillis;
 extern uint32_t statusScheduleMillis;
 extern const uint32_t STATUS_DELAY_MS;
 
+// LoRa'nin RF'ten kendini "hazirim" diye bildiren ilk konum beacon'i, sistem acildiktan
+// sonra bu sure dolmadan gonderilmez (bkz. aprs_igate.cpp sendIGatePosition()/handleIGateTx())
+// - pil ile calisirken OLED/Nextion guc anahtarlarinin (AFSK tarafindaki DISPLAY_POWER_STAGGER_MS)
+// ve AFSK'nin kendi RF beacon'inin (AFSK_FIRST_BEACON_DELAY_MS) akim cekisiyle CAKISMAMASI
+// icin AYNI guvenlik mantigi burada da uygulanir. SADECE RF'i geciktirir - APRS-IS'e giden
+// konum, WiFi/APRS-IS baglanti prosedurunun normal bir parcasi olarak bundan BAGIMSIZ,
+// sistem acilir acilmaz gider.
+extern const uint32_t LORA_FIRST_RF_BEACON_DELAY_MS;
+
 extern uint32_t restartIntervalMs;
 
 extern WiFiClient aprsClient;
+
+// LoRa'nin KENDI APRS-IS baglantisinin login dogrulama durumu - AFSK'nin aprsVerified'i
+// ile AYNI amac (bkz. Afsk_globals.h). aprsClient.connected() SADECE TCP soketinin acik
+// oldugunu gosterir, sunucunun "logresp ... verified" yanitini GERCEKTEN onaylayip
+// onaylamadigini (yanlis passcode, henuz yanit gelmedi vb.) YANSITMAZ - bu bayrak o
+// bosluguu kapatir. connectAprsIs() (network.cpp) icinde guncellenir.
+extern bool loraAprsVerified;
 
 /* APRS-IS son veri alinan zaman / keepalive - network.cpp ve aprs_igate.cpp arasinda paylasilir */
 extern unsigned long lastAprsDataMs;
@@ -238,6 +321,8 @@ extern const unsigned long APRS_KEEPALIVE_INTERVAL;
  * bekleme dongulerinde (network.cpp, .ino setup) ESP32'nin kendi idle-task WDT'si
  * disinda hicbir koruma yoktu. Simdi gercek esp_task_wdt kullaniliyor. */
 void initWatchdog();
+void initWatchdogSystem(); // TWDT kurulumu (BIR KEZ, tum gorevler olusturulmadan ONCE)
+void addThisTaskToWatchdog(const char* taskName); // cagiran gorevi TWDT'ye kaydeder
 void feedWatchdog();
 
 /* ---- config_store.cpp ---- */
@@ -271,13 +356,17 @@ void sendTelemetry();
 String addIGateToPacket(const ParsedAPRS& p);
 void tryForwardIsMessage(const String& aprsLine);
 void processLoRaPacket();
-void tryDigipeat(const String& packet);
+// Web arayuzunden ("LoRa Test Paketi Gonder" dugmesi) tetiklenir, SADECE loraLoop()
+// icinden (loraTestTxRequested bayragi uzerinden) cagrilmalidir - bkz. globals.cpp'deki
+// loraTestTxRequested notu. Callsign gecersizse (uzunluk<3) false doner, sendMessage()
+// hic cagrilmaz.
+bool sendLoraTestPacket();
+bool tryDigipeat(const String& packet, String& outNewHeader);
 void handleIGateTx();
 
-// RX LED (GPIO15) - LoRa paketi alindiginda AFSK'tan ayirt edilebilmesi icin
-// tek uzun yanma yerine kisa kisa birkac kez yanip soner (bkz. ana .ino).
-void triggerLoraRxLedBlink();
-void serviceLoraRxLedBlink();
+// Paylasilan RX LED blink tetikleyicisi (GPIO38, bkz. Afsk_globals.h/config.h) - LoRa
+// paketi alindiginda da AFSK ile AYNI kisa-kisa blink mekanizmasi kullanilir.
+void triggerRxLedBlink();
 
 /* ---- web_dashboard.cpp ---- */
 String dashboardCSS();
@@ -291,6 +380,8 @@ void setupDashboard();
 void handleDashboardRoot();
 void handleApiStats();
 void handleApiPackets();
+void handleApiTestTx();
+void handleApiTestTxStatus();
 void handleConfigRedirect();
 void handleConfigIstasyonGet();
 void handleConfigLoraGet();
@@ -313,11 +404,19 @@ void handleFirmwareUpload();
 /* ---- oled.cpp ---- */
 void setupOled();
 void updateOledDashboard();
+// OLED'de "Yazilim Yukleniyor" ekranini gosterir - .bin yuklemesi (Lora_web_dashboard.cpp:
+// handleFirmwareUpload()) basladiginda DOGRUDAN cagrilir (ayrica ota_in_progress izlendigi
+// surece updateOledDashboard() icinden de cagrilabilir).
+void loraShowOtaUploadingScreen();
 void drawSentMessageOled();
 // Paylasilan OLED'de kisa sureli "... PAKET ALINDI" bildirimi gosterir (LoRa ve AFSK
 // RX'i icin ortak) ve "Son Paket" rotasyon sayfasinin (lastOledPacketStr) da bu paketi
 // yansitmasini saglar. modeLabel orn. "LoRa" veya "AFSK".
 void triggerRxPacketFlash(const char* modeLabel, const String& packetStr);
+// LoRa'nin kendi APRS-IS baglanti denemesi sonuclandiktan hemen sonra (loraSetup()
+// icinden) cagirilir - acilis ekranini, artik bilinen gercek LoRa durumuyla
+// yeniden cizer (bkz. Lora_display_ui.cpp'deki detayli not).
+void loraShowSplashConnectionResult(bool loraOk);
 
 /* ---- ota.cpp ---- */
 void startOTAMode();
@@ -326,6 +425,13 @@ void setupOTAServer();
 /* ---- Lora_main.cpp (eskiden ana .ino'ydu; artik AFSK projesinin setup()'inden
  * cagirilan bagimsiz bir modul, bkz. Lora_main.cpp basindaki aciklama) ---- */
 float readBatteryVoltage();
+
+// Lora_display_ui.cpp'de tanimli: pusula hesaplari (Haversine mesafe + ilk-yon
+// bearing) ve EEPROM'daki kendi konumumuzu float'a cevirme - hem OLED pusula
+// sayfasi hem de web pusula karti (/lora/api/compass, Lora_web_dashboard.cpp) kullanir.
+float loraAprsDistanceKm(float lat1, float lon1, float lat2, float lon2);
+float loraAprsBearingDeg(float lat1, float lon1, float lat2, float lon2);
+float getEepromCoord(uint16_t addr, uint8_t len, bool isLon);
 String loraGetUptimeString();
 void loraSetup();          // eskiden setup() - AFSK ana .ino'nun setup()'inin sonunda cagirilir
 void loraLoop();           // eskiden loop() - dogrudan cagrilmaz, loraTask icinden donguyle cagrilir

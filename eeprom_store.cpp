@@ -1,6 +1,11 @@
 #include "eeprom_store.h"
+#include "eeprom_mutex.h"
 
+// NOT: eepromLock()/eepromUnlock() RECURSIVE mutex kullanir - bu fonksiyonlari
+// zaten disaridan eepromLock() ile kilitlenmis bir blok (orn. bir web kaydetme
+// handler'i) icinden cagirmak guvenlidir, kenetlenme (deadlock) olusmaz.
 void eepromWriteStringSafe(uint16_t addr, const char* str, uint8_t maxLen) {
+    eepromLock();
     for (uint8_t i = 0; i < maxLen; i++) {
         if (str[i] == '\0') {
             EEPROM.write(addr + i, '\0');
@@ -9,9 +14,11 @@ void eepromWriteStringSafe(uint16_t addr, const char* str, uint8_t maxLen) {
             EEPROM.write(addr + i, str[i]);
         }
     }
+    eepromUnlock();
 }
 
 void eepromReadStringSafe(uint16_t addr, char* buffer, uint8_t maxLen) {
+    eepromLock();
     for (uint8_t i = 0; i < maxLen; i++) {
         buffer[i] = EEPROM.read(addr + i);
         if (buffer[i] == '\0' || (uint8_t)buffer[i] == 0xFF) {
@@ -20,6 +27,7 @@ void eepromReadStringSafe(uint16_t addr, char* buffer, uint8_t maxLen) {
         }
     }
     buffer[maxLen] = '\0';
+    eepromUnlock();
 }
 
 // Bir dizgenin (orn. EEPROM'dan okunan cagri isareti) sadece yazdirilabilir ASCII
@@ -47,6 +55,7 @@ static bool isPrintableAscii(const char* s) {
 // WIFI2 alanlarini kullaniyordu, bu da kullaniciyi yaniltiyordu (orada girilen
 // bilgi hicbir zaman gercekte baglanmak icin kullanilmiyordu).
 void saveAfskWifiSettings() {
+    eepromLock(); // tum alanlar + commit TEK atomik islem olarak kilitli (bkz. eeprom_mutex.h)
     eepromWriteStringSafe(EEPROM_ADDR_WIFI1,    wifi_ssid.c_str(),     EEPROM_LEN_WIFI1);
     eepromWriteStringSafe(EEPROM_ADDR_PASS1,    wifi_pass.c_str(),     EEPROM_LEN_PASS1);
     eepromWriteStringSafe(EEPROM_ADDR_WIFI_GSM, wifi_gsm_ssid.c_str(), EEPROM_LEN_WIFI_GSM);
@@ -54,7 +63,8 @@ void saveAfskWifiSettings() {
     char buf[4];
     snprintf(buf, sizeof(buf), "%d", wifi_sel);
     eepromWriteStringSafe(EEPROM_ADDR_WIFI_SEL, buf, EEPROM_LEN_WIFI_SEL);
-    EEPROM.commit();
+    eepromCommitSafe();
+    eepromUnlock();
 }
 
 void loadFromEEPROM() {
@@ -79,7 +89,7 @@ void loadFromEEPROM() {
         // reddedip cihazin fabrika varsayilani "ESP_XXXXXX" ile yayin yapmasina yol acardi.
         aprs_callsign = "NOCALL-10";
         eepromWriteStringSafe(EEPROM_ADDR_CALLSIGN, aprs_callsign.c_str(), EEPROM_LEN_CALLSIGN);
-        EEPROM.commit();
+        eepromCommitSafe();
     }
 
     eepromReadStringSafe(EEPROM_ADDR_PASS, buf, EEPROM_LEN_PASS);
@@ -154,8 +164,8 @@ void loadFromEEPROM() {
 
     // RX Hassasiyeti (AGC taban esigi)
     eepromReadStringSafe(EEPROM_ADDR_RX_THRESH, buf, EEPROM_LEN_RX_THRESH);
-    rx_threshold = (strlen(buf) > 0) ? atoi(buf) : 20;
-    if (rx_threshold < 1 || rx_threshold > 100) rx_threshold = 20;
+    rx_threshold = (strlen(buf) > 0) ? atoi(buf) : 100;
+    if (rx_threshold < 1 || rx_threshold > 100) rx_threshold = 100;
 
     // AGC Orani (esigin sinyal zarfinin yuzde kaci olacagi)
     eepromReadStringSafe(EEPROM_ADDR_AGC_RATIO, buf, EEPROM_LEN_AGC_RATIO);
@@ -172,10 +182,10 @@ void loadFromEEPROM() {
     carrier_loss_samples = (strlen(buf) > 0) ? atoi(buf) : 200;
     if (carrier_loss_samples < 50 || carrier_loss_samples > 250) carrier_loss_samples = 200;
 
-    // Ekran Tipi (0=Ekransiz, 1=OLED 1.3", 2=Nextion, 3=OLED 0.96")
+    // Ekran Tipi (0=Yok, 1=OLED, 2=Nextion). OLED ve Nextion karsilikli dislamalidir.
     eepromReadStringSafe(EEPROM_ADDR_DISPLAY_TYPE, buf, EEPROM_LEN_DISPLAY_TYPE);
-    display_type = (strlen(buf) > 0) ? atoi(buf) : DISPLAY_NONE;
-    if (display_type < 0 || display_type > 3) display_type = DISPLAY_NONE;
+    display_type = (strlen(buf) > 0) ? atoi(buf) : DISPLAY_OLED;
+    if (display_type < DISPLAY_NONE || display_type > DISPLAY_OLED_096) display_type = DISPLAY_OLED;
 
     // Kara Liste (virgulle ayrilmis cagri isaretleri)
     eepromReadStringSafe(EEPROM_ADDR_BLACKLIST, buf, EEPROM_LEN_BLACKLIST);
@@ -221,6 +231,32 @@ void loadFromEEPROM() {
         afsk_enabled = (v != 0);
     }
 
+    // Hava durumu komutu acik/kapali anahtari: ayni "0xFF/ilk kurulum = acik" mantigi.
+    {
+        uint8_t v = EEPROM.read(EEPROM_ADDR_WEATHER_CMD_EN);
+        weather_cmd_enabled = (v != 0);
+    }
+
+    // OLED guc anahtari (SI2302, GPIO15): ayni "0xFF/ilk kurulum = acik" mantigi.
+    // setOledPower() pinMode/digitalWrite'i de uygular - sadece oled_power_en degiskenini
+    // guncellemek fiziksel pini etkilemez.
+    {
+        uint8_t v = EEPROM.read(EEPROM_ADDR_OLED_POWER_EN);
+        setOledPower(v != 0);
+    }
+
+    // KADEMELI ACILIS: Nextion'u OLED'den DISPLAY_POWER_STAGGER_MS kadar sonra ac - EEPROM'da
+    // ikisi de varsayilan ACIK oldugu icin (0xFF) ayni anda devreye girselerdi, pil ile
+    // calisirken iki SI2302'nin ani akim cekisi ust uste binip ESP32-S3'u brownout'a
+    // dusurebilirdi (bkz. config.h AFSK_FIRST_BEACON_DELAY_MS/DISPLAY_POWER_STAGGER_MS notu).
+    delay(DISPLAY_POWER_STAGGER_MS);
+
+    // Nextion guc anahtari (SI2302, GPIO17): ayni desen.
+    {
+        uint8_t v = EEPROM.read(EEPROM_ADDR_NEXTION_POWER_EN);
+        setNextionPower(v != 0);
+    }
+
     Serial.println("\n--- EEPROM CONFIGURATION LOADED ---");
     Serial.println("OP MODE: " + String(op_mode == 0 ? "IGATE" : (op_mode == 1 ? "DIGI" : "BOTH")));
     Serial.println("WIFI SEL: " + String(wifi_sel == 1 ? "GSM" : "EV"));
@@ -244,7 +280,7 @@ void loadFromEEPROM() {
     Serial.println("CALISMA SURESI: " + String(run_duration_hour) + " saat");
     Serial.println("RX HASSASIYETI (taban): " + String(rx_threshold));
     Serial.println("AGC ORANI: %" + String(agc_ratio));
-    Serial.println("EKRAN TIPI: " + String(display_type == DISPLAY_OLED ? "OLED 1.3\"" : (display_type == 3 ? "OLED 0.96\"" : (display_type == DISPLAY_NEXTION ? "Nextion" : "Ekransiz"))));
+    Serial.println("EKRAN: " + String(display_type == DISPLAY_NEXTION ? "Nextion (UART)" : (display_type == DISPLAY_OLED ? "OLED (I2C)" : "Yok")));
     Serial.println("KARA LISTE: " + (blacklist_calls.length() > 0 ? blacklist_calls : String("(bos)")));
     Serial.println("EN UZUN TEK DONMA (kayitli rekor): " + String(maxMissedBurst));
     Serial.println("AP SSID: " + ap_ssid);
@@ -256,15 +292,33 @@ void loadFromEEPROM() {
 // networkTask (Core 0) icinden her dongude cagrilir. maxMissedBurst yeni bir rekora
 // ulastiginda (yeni bir tek seferlik donma onceki en kotu degeri astiginda) EEPROM'a
 // yazar, boylece reboot sonrasi da kaybolmaz. Deger degismedigi surece flash'a yazmaz.
+//
+// COOLDOWN NOTU: ESP32'de EEPROM.commit() degisen TEK bayti degil, emule edilmis
+// TUM bloğu (COMBINED_EEPROM_SIZE, 2048 bayt) flash'a yeniden yazar. Gurultulu bir RF
+// ortaminda (orn. yeni kurulan/ayarlanmamis bir istasyon) art arda kisa arayla farkli
+// "yeni rekor" degerleri gelebilir - her biri ayri bir tam blok yazimi tetiklerse flash'in
+// sinirli yazma omrunu (~100k dongu) haftalar/aylar yerine gunler icinde tuketebilir.
+// Bu yuzden gercek rekor RAM'de (maxMissedBurst) aninda guncellenir/gosterilir, ama
+// EEPROM'a yazim en fazla MIN_BURST_SAVE_INTERVAL_MS'de bir yapilir - teshis amacli bir
+// sayac oldugu icin son birkac saniyelik en kotu degerin reboot sonrasi kaybolmasi kabul
+// edilebilir bir bedel.
+#define MIN_BURST_SAVE_INTERVAL_MS 30000UL
 void saveMaxBurstIfNeeded() {
     static uint32_t lastSaved = 0;
+    static uint32_t lastSaveTime = 0;
     uint32_t current = maxMissedBurst;
-    if (current != lastSaved) {
-        char buf[EEPROM_LEN_MAX_BURST];
-        snprintf(buf, sizeof(buf), "%lu", (unsigned long)current);
-        eepromWriteStringSafe(EEPROM_ADDR_MAX_BURST, buf, EEPROM_LEN_MAX_BURST);
-        EEPROM.commit();
-        lastSaved = current;
-        Serial.println("[EEPROM] En uzun tek donma rekoru guncellendi: " + String(current));
-    }
+    if (current == lastSaved) return;
+
+    uint32_t now = millis();
+    if (lastSaveTime != 0 && (now - lastSaveTime) < MIN_BURST_SAVE_INTERVAL_MS) return;
+
+    char buf[EEPROM_LEN_MAX_BURST];
+    snprintf(buf, sizeof(buf), "%lu", (unsigned long)current);
+    eepromLock();
+    eepromWriteStringSafe(EEPROM_ADDR_MAX_BURST, buf, EEPROM_LEN_MAX_BURST);
+    eepromCommitSafe();
+    eepromUnlock();
+    lastSaved = current;
+    lastSaveTime = now;
+    Serial.println("[EEPROM] En uzun tek donma rekoru guncellendi: " + String(current));
 }

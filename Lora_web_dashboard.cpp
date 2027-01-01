@@ -1,4 +1,5 @@
 #include "Lora_globals.h"
+#include "AprsParser.h" // handleApiCompass() icin: parseAPRS/ParsedAPRS
 #include <ArduinoJson.h>
 #include <Update.h>
 
@@ -14,6 +15,14 @@ extern String wifi_gsm_ssid;
 extern String wifi_gsm_pass;
 extern int wifi_sel; // 0=Ev, 1=GSM - LoRa'nin kendi wifi_mode'uyla AYNI anlam
 extern void saveAfskWifiSettings();
+
+// DAR (narrow) extern: /lora/update TUM cihazin (AFSK dahil) firmware'ini flaslar.
+// AFSK'nin DMA tabanli surekli-ADC surucusu (adc_continuous) hala arka planda
+// calisirken flash yazimi (Update.write) yapilirsa, AFSK'nin kendi OTA'sinda
+// once karsilasilan DMA/flash kaynagi cakismasi (yukleme yarida tikanmasi) burada
+// da olusabilir - bkz. afsk_modem.cpp pauseContinuousAdc() tanimindaki detayli not.
+extern void pauseContinuousAdc();
+extern void resumeContinuousAdc();
 
 /* Ortak CSS - kart/rozet tasarim dili (referans: 1200Baud_AFSK_APRS_I_Gate_Stabil_v1.0.1
  * web_dashboard.cpp ile ayni tasarim dilinden, LoRa projesine uyarlanmis). */
@@ -103,7 +112,7 @@ String dashboardCSS() {
 }
 
 String loraNavBar(const char* active) {
-  String h = "<nav><a class='brand' href='/lora'>&#128225; LoRa APRS I-Gate</a><div class='nl'>";
+  String h = "<nav><a class='brand' href='/lora'>&#128225; SAYHA Dual Aprs I-Gate</a><div class='nl'>";
   h += "<a href='/lora'"; if(strcmp(active,"dash")==0) h += " class='on'"; h += ">Dashboard</a>";
   h += "<a href='/lora/config'"; if(strcmp(active,"cfg")==0) h += " class='on'"; h += ">Ayarlar</a>";
   h += "<a href='/lora/update'"; if(strcmp(active,"ota")==0) h += " class='on'"; h += ">Firmware</a>";
@@ -197,7 +206,12 @@ void handleDashboardRoot() {
   bool digiEnabled = (atoi(digiBuf) == 1);
 
   bool wifiOk = (WiFi.status() == WL_CONNECTED);
-  bool aprsOk = aprsClient.connected();
+  // aprsClient.connected() SADECE TCP soketinin acik oldugunu gosterir - sunucunun
+  // login'i GERCEKTEN dogruladigini (loraAprsVerified) ayirt etmez. AFSK'nin kendi
+  // APRS-IS durum gosterimiyle (isConnectedToAPRS/aprsVerified) AYNI uc-durumlu mantik:
+  // Kopuk / Bagli (Dogrulanmadi!) / Bagli.
+  bool aprsOk = aprsClient.connected() && loraAprsVerified;
+  bool aprsConnectedUnverified = aprsClient.connected() && !loraAprsVerified;
 
   String html;
   html.reserve(6000);
@@ -241,13 +255,46 @@ void handleDashboardRoot() {
             "<p style='color:#94a3b8;font-size:12px;margin-top:6px'>RSSI -120dBm (zayif) .. -30dBm (guclu) araliginda olceklenir.</p>"
             "</div>");
 
+  // Pusula karti: en son konum iceren LoRa paketinin bize gore yonu/mesafesi -
+  // AFSK dashboard'undaki pusula ile AYNI gorsel/JS mantik (bkz. Afsk_web_dashboard.cpp),
+  // veri kaynagi /lora/api/compass (handleApiCompass).
+  html += F("<div class='card' id='compasscard' style='margin-bottom:16px;border:2px solid #0ea5e9;background:linear-gradient(135deg,#f0f9ff 0%,#e0f2fe 60%,#f8fafc 100%);overflow:hidden'>"
+            "<div style='display:flex;justify-content:space-between;align-items:center;margin-bottom:10px'>"
+            "<span style='font-size:14px;color:#0369a1;font-weight:700;text-transform:uppercase;letter-spacing:.5px'>&#129517; Pusula (Son Konum Paketi)</span>"
+            "<span id='cpsym' style='font-family:monospace;font-size:13px;font-weight:700;background:#e2e8f0;color:#334155;padding:2px 8px;border-radius:6px;display:none'>-</span>"
+            "</div>"
+            "<div id='cpempty' style='color:#94a3b8;font-size:13.5px;text-align:center;padding:14px 0'>Henuz konum iceren bir paket alinmadi (veya kendi konumumuz tanimli degil)</div>"
+            "<div id='cpbody' style='display:none'>"
+            "<div style='display:flex;align-items:center;gap:18px;flex-wrap:wrap'>"
+            "<canvas id='cpcanvas' width='160' height='160' style='flex:0 0 auto;filter:drop-shadow(0 3px 6px rgba(15,23,42,.15))'></canvas>"
+            "<div style='flex:1;min-width:150px'>"
+            "<div style='display:flex;align-items:center;gap:8px'>"
+            // NOT: box-sizing:border-box yuzunden 36px kullaniliyor (bkz. Afsk_web_dashboard.cpp'deki ayni not).
+            "<div id='cpicon' style='position:relative;width:36px;height:36px;margin-left:4px;margin-top:4px;display:none;image-rendering:pixelated;border-radius:6px;border:2px solid #bae6fd;background-color:#fff;background-image:url(/icons/sprite.png);background-repeat:no-repeat'>"
+            // Overlay rozeti (orn. "W#" paketindeki 'W'): ikonun TAM ORTASINDA - gercek
+            // APRS istemcilerindeki overlay gosterimiyle AYNI (bkz. /lora/api/compass'taki
+            // "ovl" alani notu).
+            // Cerceve rengi #bae6fd - ikon kutusunun KENDI cercevesiyle (cpicon'daki border
+            // rengiyle) AYNI, boylece rozet ikonla bir butun gibi gorunur.
+            "<span id='cpovl' style='position:absolute;top:50%;left:50%;transform:translate(-50%,-50%);width:14px;height:14px;background:#fff;color:#0f172a;font-size:10px;font-weight:800;line-height:1;border-radius:50%;border:1px solid #bae6fd;display:none;align-items:center;justify-content:center'></span>"
+            "</div>"
+            "<div style='font-size:18px;font-weight:800;color:#0f172a' id='cpcall'>-</div>"
+            "</div>"
+            "<div style='display:inline-flex;align-items:center;gap:6px;margin-top:6px;background:linear-gradient(90deg,#2563eb,#0ea5e9);color:#fff;font-weight:700;font-size:13px;padding:4px 12px;border-radius:20px;box-shadow:0 2px 5px rgba(37,99,235,.35)' id='cpdist'>-</div>"
+            "<div style='font-size:12.5px;color:#475569;margin-top:8px;word-break:break-word;border-left:3px solid #bae6fd;padding-left:8px;font-style:italic' id='cpcmt'></div>"
+            "<div style='font-size:11px;color:#94a3b8;margin-top:8px' id='cptime'></div>"
+            "</div>"
+            "</div>"
+            "</div>"
+            "</div>");
+
   // Baglanti bilgileri karti (referanstaki ir duzeni)
   html += F("<div class='card'>");
   html += "<div class='ir'><span class='ik'>Callsign</span><span class='iv'>" + String(cs) + "</span></div>";
   html += "<div class='ir'><span class='ik'>Calisma Modu</span><span class='iv'>" + String(opMode == 0 ? "Sadece I-Gate" : (opMode == 1 ? "Sadece Digipeater" : "I-Gate + Digipeater")) + "</span></div>";
   html += "<div class='ir'><span class='ik'>Baglanti Tipi</span><span class='iv'>" + String(mode == 1 ? "GSM Interneti (Mobil)" : "Ev Interneti (WiFi)") + "</span></div>";
   html += "<div class='ir'><span class='ik'>WiFi</span><span id='bwifi' class='badge " + String(wifiOk ? "ok" : "er") + "'>" + String(wifiOk ? WiFi.SSID() + " (" + String(WiFi.RSSI()) + " dBm)" : String("Bagli degil")) + "</span></div>";
-  html += "<div class='ir'><span class='ik'>APRS-IS</span><span id='baprs' class='badge " + String(aprsOk ? "ok" : "er") + "'>" + String(aprsOk ? "Bagli" : "Bagli degil") + "</span></div>";
+  html += "<div class='ir'><span class='ik'>APRS-IS</span><span id='baprs' class='badge " + String(aprsOk ? "ok" : (aprsConnectedUnverified ? "wn" : "er")) + "'>" + String(aprsOk ? "Bagli" : (aprsConnectedUnverified ? "Bagli (Dogrulanmadi!)" : "Bagli degil")) + "</span></div>";
   html += "<div class='ir'><span class='ik'>Digipeater</span><span class='badge " + String(opMode == 0 ? "wn" : (digiEnabled ? "ok" : "wn")) + "'>" + String(opMode == 0 ? "Pasif (Mod)" : (digiEnabled ? "Aktif" : "Pasif")) + "</span></div>";
   html += "<div class='ir'><span class='ik'>Sunucu</span><span class='iv'>" + String(server_) + ":" + String(portStr) + "</span></div>";
   html += "<div class='ir'><span class='ik'>Batarya</span><span class='iv' id='svbat'>" + String(readBatteryVoltage(), 2) + " V</span></div>";
@@ -296,8 +343,8 @@ void handleDashboardRoot() {
             "b.textContent=d.wok?d.ssid+' ('+d.rssi+' dBm)':'Bagli degil';"
             "b.className='badge '+(d.wok?'ok':'er');"
             "var a=document.getElementById('baprs');"
-            "a.textContent=d.aok?'Bagli':'Bagli degil';"
-            "a.className='badge '+(d.aok?'ok':'er');"
+            "a.textContent=d.aok?'Bagli':(d.aunv?'Bagli (Dogrulanmadi!)':'Bagli degil');"
+            "a.className='badge '+(d.aok?'ok':(d.aunv?'wn':'er'));"
             "var pct=Math.max(0,Math.min(100,Math.round((d.lrssi+120)/90*100)));"
             "var bar=document.getElementById('sigbar');"
             "bar.style.width=pct+'%';"
@@ -335,7 +382,84 @@ void handleDashboardRoot() {
             "h+='<td>'+d[i].d+'</td></tr>';}"
             "box.innerHTML=h;"
             "}).catch(()=>{})}"
-            "u();p();setInterval(u,5000);setInterval(p,5000);");
+            // Pusula: AFSK dashboard'undaki compass() ile AYNI cizim mantigi (bkz.
+            // Afsk_web_dashboard.cpp), kaynagi SADECE /lora/api/compass.
+            "function compassDirTxt(b){"
+            "var dirs=['K','KD','D','GD','G','GB','B','KB'];"
+            "return dirs[Math.round(b/45)%8];"
+            "}"
+            "function compass(){fetch('/lora/api/compass').then(r=>r.json()).then(d=>{"
+            "var empty=document.getElementById('cpempty'),body=document.getElementById('cpbody'),sym=document.getElementById('cpsym'),icon=document.getElementById('cpicon'),ovl=document.getElementById('cpovl');"
+            "if(!d.found){empty.style.display='block';body.style.display='none';sym.style.display='none';icon.style.display='none';ovl.style.display='none';return;}"
+            "empty.style.display='none';body.style.display='block';"
+            // AFSK dashboard'undaki AYNI mantik: primer tablo sprite.png, alternatif tablo
+            // sprite_alt.png kullanir; sprite_alt.png yuklenmemisse dataset.failed bayragi
+            // HER pollda kontrol edilip metin rozetine duser (bkz. Afsk_web_dashboard.cpp'deki
+            // ayni duzeltme notu - eski kod bu fallback'i bir sonraki pollda geri aliyordu).
+            "if(d.icon_r>=0&&d.icon_c>=0){"
+            "var spriteUrl=d.icon_alt?'/icons/sprite_alt.png':'/icons/sprite.png';"
+            "if(icon.dataset.src!==spriteUrl){"
+            "icon.dataset.src=spriteUrl;icon.dataset.failed='';"
+            "icon.style.backgroundImage=\"url('\"+spriteUrl+\"')\";"
+            "var probe=new Image();probe.onerror=function(){if(icon.dataset.src===spriteUrl){icon.dataset.failed='1';}};probe.src=spriteUrl;"
+            "}"
+            "if(icon.dataset.failed==='1'){"
+            "icon.style.display='none';ovl.style.display='none';if(d.sym_t&&d.sym_c){sym.style.display='inline-block';sym.textContent=d.sym_t+d.sym_c;}else{sym.style.display='none';}"
+            "}else{"
+            "icon.style.backgroundPosition=(-d.icon_c*32)+'px '+(-d.icon_r*32)+'px';icon.style.display='inline-block';sym.style.display='none';"
+            "if(d.ovl){ovl.textContent=d.ovl;ovl.style.display='flex';}else{ovl.style.display='none';}"
+            "}"
+            "}"
+            "else{icon.style.display='none';ovl.style.display='none';if(d.sym_t&&d.sym_c){sym.style.display='inline-block';sym.textContent=d.sym_t+d.sym_c;}else{sym.style.display='none';}}"
+            "document.getElementById('cpcall').textContent=d.call;"
+            "document.getElementById('cpdist').textContent=(d.dist<10?d.dist.toFixed(1):Math.round(d.dist))+' km - '+compassDirTxt(d.brng)+' ('+Math.round(d.brng)+'\\u00b0)';"
+            "document.getElementById('cpcmt').textContent=d.cmt||'';"
+            "document.getElementById('cptime').textContent='Paket zamani: '+d.t;"
+            "var cv=document.getElementById('cpcanvas'),ctx=cv.getContext('2d');"
+            "var cx=80,cy=78,r=60;"
+            "ctx.clearRect(0,0,cv.width,cv.height);"
+            "var bgGrad=ctx.createRadialGradient(cx,cy,4,cx,cy,r);"
+            "bgGrad.addColorStop(0,'#ffffff');bgGrad.addColorStop(1,'#dbeafe');"
+            "ctx.fillStyle=bgGrad;ctx.beginPath();ctx.arc(cx,cy,r,0,2*Math.PI);ctx.fill();"
+            "ctx.lineWidth=3;ctx.strokeStyle='#0ea5e9';ctx.stroke();"
+            "ctx.lineWidth=1;ctx.strokeStyle='#bae6fd';"
+            "ctx.beginPath();ctx.arc(cx,cy,r-9,0,2*Math.PI);ctx.stroke();"
+            "for(var a=0;a<360;a+=10){"
+            "var major=(a%30===0),cardinal=(a%90===0);"
+            "var len=major?11:5,wid=major?2:1;"
+            "ctx.strokeStyle=cardinal?(a===0?'#dc2626':'#0f172a'):(major?'#64748b':'#93c5fd');"
+            "ctx.lineWidth=wid;"
+            "var t=a*Math.PI/180,sx=Math.sin(t),sy=-Math.cos(t);"
+            "ctx.beginPath();ctx.moveTo(cx+r*sx,cy+r*sy);ctx.lineTo(cx+(r-len)*sx,cy+(r-len)*sy);ctx.stroke();"
+            "}"
+            "ctx.textAlign='center';ctx.textBaseline='middle';"
+            "var lbl=[[0,'K','#dc2626',13],[45,'KD','#64748b',10],[90,'D','#0f172a',13],[135,'GD','#64748b',10],[180,'G','#0f172a',13],[225,'GB','#64748b',10],[270,'B','#0f172a',13],[315,'KB','#64748b',10]];"
+            "for(var li=0;li<lbl.length;li++){"
+            "var a2=lbl[li][0],t2=a2*Math.PI/180,sx2=Math.sin(t2),sy2=-Math.cos(t2);"
+            "var lr=r-22;"
+            "ctx.fillStyle=lbl[li][2];ctx.font='bold '+lbl[li][3]+'px Inter,sans-serif';"
+            "ctx.fillText(lbl[li][1],cx+lr*sx2,cy+lr*sy2);"
+            "}"
+            "var rad=d.brng*Math.PI/180;"
+            "var tipR=r-16,tailR=16;"
+            "var ex=cx+tipR*Math.sin(rad),ey=cy-tipR*Math.cos(rad);"
+            "var txr=cx-tailR*Math.sin(rad),tyr=cy+tailR*Math.cos(rad);"
+            "var perpX=Math.cos(rad)*6,perpY=Math.sin(rad)*6;"
+            "ctx.save();"
+            "ctx.shadowColor='rgba(15,23,42,.35)';ctx.shadowBlur=5;ctx.shadowOffsetY=1;"
+            "var needleGrad=ctx.createLinearGradient(cx,cy,ex,ey);"
+            "needleGrad.addColorStop(0,'#f97316');needleGrad.addColorStop(1,'#dc2626');"
+            "ctx.fillStyle=needleGrad;"
+            "ctx.beginPath();ctx.moveTo(ex,ey);ctx.lineTo(cx+perpX,cy+perpY);ctx.lineTo(cx-perpX,cy-perpY);ctx.closePath();ctx.fill();"
+            "ctx.fillStyle='#94a3b8';"
+            "ctx.beginPath();ctx.moveTo(txr,tyr);ctx.lineTo(cx+perpX*0.6,cy+perpY*0.6);ctx.lineTo(cx-perpX*0.6,cy-perpY*0.6);ctx.closePath();ctx.fill();"
+            "ctx.restore();"
+            "var hubGrad=ctx.createRadialGradient(cx-2,cy-2,1,cx,cy,7);"
+            "hubGrad.addColorStop(0,'#ffffff');hubGrad.addColorStop(1,'#1e293b');"
+            "ctx.fillStyle=hubGrad;ctx.beginPath();ctx.arc(cx,cy,6,0,2*Math.PI);ctx.fill();"
+            "ctx.lineWidth=1.5;ctx.strokeStyle='#0f172a';ctx.stroke();"
+            "}).catch(()=>{})}"
+            "u();p();compass();setInterval(u,5000);setInterval(p,5000);setInterval(compass,5000);");
   html += F("</script></body></html>");
 
   server.send(200, "text/html", html);
@@ -353,7 +477,9 @@ void handleApiStats() {
   doc["heap"] = ESP.getFreeHeap();
   doc["vbat"] = String(readBatteryVoltage(), 2);
   doc["wok"]  = (WiFi.status() == WL_CONNECTED);
-  doc["aok"]  = aprsClient.connected();
+  // aok: TCP soketi acik VE login dogrulanmis (bkz. loraAprsVerified notu, network.cpp).
+  doc["aok"]  = aprsClient.connected() && loraAprsVerified;
+  doc["aunv"] = aprsClient.connected() && !loraAprsVerified; // Bagli ama dogrulanmamis (yanlis passcode/henuz yanit yok)
   doc["ssid"] = (WiFi.status() == WL_CONNECTED) ? WiFi.SSID() : String("");
   doc["rssi"] = (WiFi.status() == WL_CONNECTED) ? WiFi.RSSI() : 0;
   doc["lrssi"] = lastRssi;
@@ -363,6 +489,91 @@ void handleApiStats() {
   json.reserve(512);
   serializeJson(doc, json);
   server.send(200, "application/json", json);
+}
+
+/* ---- PUSULA (LoRa): en son konum iceren LoRa paketinin bize gore mesafe/yonu ----
+ * loraDrawOledPageCompass() (Lora_display_ui.cpp) ile AYNI mantik: lora_rx_history
+ * SADECE ham TNC2 metnini sakladigi icin (konum alanlari AYRISTIRILMIS olarak
+ * tutulmuyor), her istekte en yeniden en eskiye dogru parseAPRS() ile ilk gecerli
+ * konumu bulana kadar tarariz - AFSK tarafindaki /api/compass'in aksine (orada
+ * rx_history zaten hasPos/lat/lon alanlarini hazir tutuyor). */
+void handleApiCompass() {
+  float ownLat = getEepromCoord(EEPROM_ADDR_LATI, EEPROM_LEN_LATI, false);
+  float ownLon = getEepromCoord(EEPROM_ADDR_LONG, EEPROM_LEN_LONG, true);
+  bool haveOwn = (ownLat != 0.0f || ownLon != 0.0f);
+
+  int foundIdx = -1;
+  ParsedAPRS foundP;
+  if (haveOwn) {
+    for (uint8_t i = 0; i < lora_rx_history_count; i++) {
+      uint8_t idx = (lora_rx_history_index + LORA_HISTORY_SIZE - 1 - i) % LORA_HISTORY_SIZE;
+      String rawPacket = String(lora_rx_history[idx].data);
+      if (rawPacket.length() > 0) {
+        ParsedAPRS p = parseAPRS(rawPacket);
+        if (p.pos.valid) { foundIdx = idx; foundP = p; break; }
+      }
+    }
+  }
+
+  String j;
+  if (foundIdx < 0) {
+    j = "{\"found\":false}";
+  } else {
+    float dist = loraAprsDistanceKm(ownLat, ownLon, foundP.pos.lat, foundP.pos.lon);
+    float brng = loraAprsBearingDeg(ownLat, ownLon, foundP.pos.lat, foundP.pos.lon);
+
+    String call = foundP.header.from;
+    String cmt = foundP.pos.comment;
+    auto jsonEscape = [](String &s) {
+      s.replace("\\", "\\\\");
+      s.replace("\"", "\\\"");
+      for (uint16_t ci = 0; ci < s.length(); ci++) {
+        uint8_t cch = (uint8_t)s[ci];
+        if (cch < 0x20 && cch != 0) s.setCharAt(ci, '.');
+      }
+    };
+    jsonEscape(call);
+    jsonEscape(cmt);
+    String symT = String(foundP.pos.symbolTable);
+    String symC = String(foundP.pos.symbol);
+    jsonEscape(symT);
+    jsonEscape(symC);
+
+    // Ikon konumu: AFSK tarafindaki /api/compass ile AYNI sprite sheet/hesap - HEM
+    // primer ('/', data/icons/sprite.png) HEM alternatif ('\', data/icons/sprite_alt.png)
+    // tablo icin AYNI 16x6 hucreli/32x32 formul. Hangi dosyanin kullanilacagina istemci
+    // tarafi icon_alt alanina gore karar verir (bkz. Afsk_web_dashboard.cpp'deki ayni not).
+    // APRS overlay kurali: symbolTable '/' = birincil, '\' = ikincil (alternate) tablo.
+    // BASKA herhangi bir yazdirilabilir karakterse (orn. "W#" paketindeki 'W') bu bir
+    // OVERLAY karakteridir - ikon HER ZAMAN ikincil tablodan (sprite_alt.png) gosterilir,
+    // overlay karakteri de "ovl" alaniyla istemciye iletilip ikonun uzerine kucuk bir
+    // rozet olarak cizdirilir (bkz. asagidaki JS: compass() - Afsk_web_dashboard.cpp'deki
+    // ayni mantikla, ve Lora_display_ui.cpp'deki loraDrawAprsSymbolIcon() ile AYNI kural).
+    bool validCode = ((uint8_t)foundP.pos.symbol >= 0x21 && (uint8_t)foundP.pos.symbol <= 0x7E);
+    bool isOverlay = (foundP.pos.symbolTable >= 0x21 && foundP.pos.symbolTable <= 0x7E &&
+                       foundP.pos.symbolTable != '/' && foundP.pos.symbolTable != '\\');
+    int iconRow = -1, iconCol = -1;
+    if (validCode) {
+      uint8_t idx = (uint8_t)foundP.pos.symbol - 0x21;
+      iconRow = idx / 16;
+      iconCol = idx % 16;
+    }
+    String ovl = (isOverlay && validCode) ? String(foundP.pos.symbolTable) : String("");
+    jsonEscape(ovl);
+
+    j = "{\"found\":true,\"call\":\"" + call + "\"" +
+        ",\"cmt\":\"" + cmt + "\"" +
+        ",\"sym_t\":\"" + symT + "\"" +
+        ",\"sym_c\":\"" + symC + "\"" +
+        ",\"ovl\":\"" + ovl + "\"" +
+        ",\"icon_r\":" + String(iconRow) +
+        ",\"icon_c\":" + String(iconCol) +
+        ",\"icon_alt\":" + String((foundP.pos.symbolTable == '\\' || isOverlay) ? "true" : "false") +
+        ",\"dist\":" + String(dist, 1) +
+        ",\"brng\":" + String(brng, 0) +
+        ",\"t\":\"" + String(lora_rx_history[foundIdx].timeStr) + "\"}";
+  }
+  server.send(200, "application/json", j);
 }
 
 /* Son alinan LoRa paketlerini JSON dizisi olarak dondurur (ring buffer). */
@@ -404,6 +615,41 @@ void handleApiPackets() {
   server.send(200, "application/json", j);
 }
 
+/* "LoRa Test Paketi Gonder" dugmesi: sadece bir ISTEK bayragi set eder, gercek
+ * sendMessage() cagrisi loraTask icinde (Lora_main.cpp loraLoop()) yapilir - bkz.
+ * globals.cpp'deki loraTestTxRequested notu (bu handler networkTask baglaminda
+ * calisir, SX1268/RadioLib modulune dogrudan erismek guvenli degildir). Ayni butona
+ * art arda tiklanirsa (onceki istek hala islemdeyken) "busy" ile reddedilir - boylece
+ * her tiklama EN FAZLA bir paket kuyruga sokar. */
+void handleApiTestTx() {
+  if (!lora_enabled) {
+    server.send(200, "application/json", "{\"ok\":false,\"busy\":false,\"msg\":\"LoRa alt sistemi pasif (AFSK Sistem ayarlarindan kapatilmis)\"}");
+    return;
+  }
+  if (ota_in_progress) {
+    server.send(200, "application/json", "{\"ok\":false,\"busy\":false,\"msg\":\"Firmware yuklemesi surerken test paketi gonderilemez\"}");
+    return;
+  }
+
+  bool expectedFalse = false;
+  if (!loraTestTxBusy.compare_exchange_strong(expectedFalse, true)) {
+    server.send(200, "application/json", "{\"ok\":false,\"busy\":true,\"msg\":\"Onceki test paketi hala islemde, bekleyin\"}");
+    return;
+  }
+
+  loraTestTxResult.store(0, std::memory_order_relaxed);
+  loraTestTxRequested.store(true, std::memory_order_release);
+  server.send(200, "application/json", "{\"ok\":true,\"busy\":false,\"msg\":\"Istek alindi, gonderiliyor...\"}");
+}
+
+/* Yukaridaki istegin sonucunu yoklamak icin: busy=true iken loraTask henuz islemedi,
+ * false olunca result gecerlidir (1=basarili, -1=basarisiz). */
+void handleApiTestTxStatus() {
+  bool busy = loraTestTxBusy.load(std::memory_order_acquire);
+  int result = loraTestTxResult.load(std::memory_order_acquire);
+  String j = "{\"busy\":" + String(busy ? "true" : "false") + ",\"result\":" + String(result) + "}";
+  server.send(200, "application/json", j);
+}
 
 // HTML ozniteligi (attribute) icine gomulecek metinleri guvenli hale getirir
 String loraHtmlAttrEscape(String s) {
@@ -487,21 +733,79 @@ void handleConfigIstasyonGet() {
 
 void handleConfigLoraGet() {
   char freqStr[16] = {0}, bwStr[16] = {0}, sfStr[8] = {0}, crStr[8] = {0};
+  char txpStr[8] = {0}, ocpStr[8] = {0};
   loraEepromReadStringSafe(EEPROM_ADDR_LORAFREQ, freqStr, EEPROM_LEN_LORAFREQ);
   loraEepromReadStringSafe(EEPROM_ADDR_BANDWIDTH, bwStr, EEPROM_LEN_BANDWIDTH);
   loraEepromReadStringSafe(EEPROM_ADDR_SPREADING, sfStr, EEPROM_LEN_SPREADING);
   loraEepromReadStringSafe(EEPROM_ADDR_CODINGRATE, crStr, EEPROM_LEN_CODINGRATE);
+  loraEepromReadStringSafe(EEPROM_ADDR_TXPOWER, txpStr, EEPROM_LEN_TXPOWER);
+  loraEepromReadStringSafe(EEPROM_ADDR_OCP, ocpStr, EEPROM_LEN_OCP);
   float freqMhz = atof(freqStr) / (atof(freqStr) > 1000.0f ? 1000.0f : 1.0f);
 
+  // strlen==0 kontrolu: 0 dBm GECERLI bir deger oldugundan, bos EEPROM (ilk acilis)
+  // durumunu sadece araligin disinda olmasina bakarak ayirt edemeyiz (bkz. lora_radio.cpp
+  // SX1268_LoRa_Setup()'taki ayni not).
+  int txPower = (strlen(txpStr) == 0) ? 22 : atoi(txpStr);
+  if (txPower < -9 || txPower > 22) txPower = 22;
+  int ocp = atoi(ocpStr);
+  if (ocp == 0 || ocp > 140) ocp = 140;
+
   String html = configHead("lora", "LoRa");
-  html.reserve(html.length() + 800);
+  html.reserve(html.length() + 1200);
 
   html += F("<form method='POST' action='/lora/config/lora'><fieldset><legend>LoRa</legend>");
   html += "<label>Frekans (MHz 433.775)</label><input type='text' name='freq' value='" + String(freqMhz, 3) + "' required>";
   html += "<div class='row2'><div><label>Bant Genisligi (kHz 125)</label><input type='number' name='bw' value='" + String(bwStr) + "' required></div>";
   html += "<div><label>Spreading Factor (12)</label><input type='number' name='sf' min='5' max='12' value='" + String(sfStr) + "' required></div></div>";
   html += "<label>Coding Rate (5)</label><input type='number' name='cr' min='5' max='8' value='" + String(crStr) + "' required>";
+
+  html += F("<div class='row2'><div><label>TX Gucu (dBm)</label><select name='txpower'>");
+  { const int8_t opts[] = {-9, -5, 0, 5, 10, 14, 17, 20, 22};
+    for (size_t i = 0; i < sizeof(opts); i++)
+      html += selOpt(String(opts[i]), String(opts[i]) + " dBm", String(txPower));
+  }
+  html += F("</select></div>");
+
+  html += F("<div><label>Akim Siniri / OCP (mA, max 140)</label><select name='ocp'>");
+  { const uint8_t opts[] = {40, 60, 80, 100, 120, 140};
+    for (size_t i = 0; i < sizeof(opts); i++)
+      html += selOpt(String(opts[i]), String(opts[i]) + " mA", String(ocp));
+  }
+  html += F("</select></div></div>");
+
   html += F("<button class='btn blue' type='submit'>LoRa Ayarlarini Kaydet</button></fieldset></form>");
+
+  // Test Paketi Gonder: ayri bir form DEGIL (sayfa yenilenmesin diye) - buton fetch() ile
+  // /lora/api/testtx'e POST atar, sonucu /lora/api/teststatus ile yoklar. Butonun kendisi
+  // istek bitene kadar disabled kalir - her tiklama EN FAZLA bir paket gonderir, art arda
+  // tiklamalar kuyruk olusturmaz (bkz. handleApiTestTx() notu).
+  html += F("<fieldset><legend>Test Paketi Gonder</legend>"
+            "<p style='color:#94a3b8;font-size:11.5px;margin:-6px 0 10px'>"
+            "Mevcut kaydedilmis LoRa ayarlariyla (son kaydedilen frekans/guc/SF/CR - degisiklikler "
+            "ancak yeniden baslatma sonrasi gecerli olur) RF'ten tek seferlik bir test paketi yollar. "
+            "SADECE RF - APRS-IS'e gitmez.</p>"
+            "<button type='button' class='btn blue' id='ttxbtn' onclick='sendTestTx()'>&#128225; Test Paketi Gonder</button>"
+            "<div id='ttxres' style='margin-top:8px;font-size:13.5px;font-weight:600'></div>"
+            "</fieldset>");
+  html += F("<script>"
+            "function sendTestTx(){"
+            "var b=document.getElementById('ttxbtn'),r=document.getElementById('ttxres');"
+            "b.disabled=true;b.textContent='Gonderiliyor...';r.style.color='#64748b';r.textContent='';"
+            "fetch('/lora/api/testtx',{method:'POST'}).then(function(resp){return resp.json();}).then(function(d){"
+            "if(!d.ok){b.disabled=false;b.textContent='\\uD83D\\uDCE1 Test Paketi Gonder';r.style.color='#dc2626';r.textContent=d.msg;return;}"
+            "pollTestTx();"
+            "}).catch(function(){b.disabled=false;b.textContent='\\uD83D\\uDCE1 Test Paketi Gonder';r.style.color='#dc2626';r.textContent='Baglanti hatasi';});"
+            "}"
+            "function pollTestTx(){"
+            "fetch('/lora/api/teststatus').then(function(resp){return resp.json();}).then(function(d){"
+            "var b=document.getElementById('ttxbtn'),r=document.getElementById('ttxres');"
+            "if(d.busy){setTimeout(pollTestTx,500);return;}"
+            "b.disabled=false;b.textContent='\\uD83D\\uDCE1 Test Paketi Gonder';"
+            "if(d.result>0){r.style.color='#059669';r.textContent='\\u2705 Test paketi gonderildi!';}"
+            "else{r.style.color='#dc2626';r.textContent='\\u26A0\\uFE0F Gonderim basarisiz (callsign/donanim kontrol edin)';}"
+            "}).catch(function(){setTimeout(pollTestTx,1000);});"
+            "}"
+            "</script>");
 
   html += configFoot();
   server.send(200, "text/html", html);
@@ -514,13 +818,33 @@ void handleConfigAprsisGet() {
   loraEepromReadStringSafe(EEPROM_ADDR_PASS, isPass, EEPROM_LEN_PASS);
 
   String html = configHead("aprsis", "APRS-IS");
-  html.reserve(html.length() + 700);
+  html.reserve(html.length() + 900);
+
+  // AFSK'nin Ayarlar->APRS-IS sekmesindeki durum kartiyla AYNI desen: WiFi + gercek
+  // login dogrulamasini (loraAprsVerified) yansitan APRS-IS Baglantisi badge'i. Sayfa
+  // acilista "..." gosterir, asagidaki script /lora/api/stats'tan (wok/ssid/rssi/aok/aunv)
+  // 3 saniyede bir canli guncelleme yapar.
+  html += F("<div class='card' style='margin-bottom:16px'>"
+            "<div class='ir'><span class='ik'>WiFi</span><span id='iswifi' class='badge wn'>...</span></div>"
+            "<div class='ir'><span class='ik'>APRS-IS Baglantisi</span><span id='isaprs' class='badge wn'>...</span></div>"
+            "</div>");
 
   html += F("<form method='POST' action='/lora/config/aprsis'><fieldset><legend>APRS-IS</legend>");
   html += "<label>Sunucu (euro.aprs2.net)</label><input type='text' name='host' maxlength='45' value='" + loraHtmlAttrEscape(isServer) + "' required>";
   html += "<div class='row2'><div><label>Port(14580)</label><input type='number' name='port' value='" + String(isPort) + "' required></div>";
   html += "<div><label>Passcode</label><input type='text' name='pass' maxlength='5' value='" + loraHtmlAttrEscape(isPass) + "' required></div></div>";
   html += F("<button class='btn blue' type='submit'>APRS-IS Ayarlarini Kaydet</button></fieldset></form>");
+
+  html += F("<script>function isu(){fetch('/lora/api/stats').then(r=>r.json()).then(d=>{"
+            "var w=document.getElementById('iswifi');"
+            "w.textContent=d.wok?d.ssid+' ('+d.rssi+' dBm)':'Bagli degil';"
+            "w.className='badge '+(d.wok?'ok':'er');"
+            "var a=document.getElementById('isaprs');"
+            "if(!d.aok&&!d.aunv){a.textContent='Bagli degil';a.className='badge er';}"
+            "else if(d.aunv){a.textContent='Bagli (DOGRULANMADI! Passcode kontrol edin)';a.className='badge wn';}"
+            "else{a.textContent='Bagli ve Dogrulandi';a.className='badge ok';}"
+            "}).catch(()=>{})}"
+            "isu();setInterval(isu,3000);</script>");
 
   html += configFoot();
   server.send(200, "text/html", html);
@@ -703,12 +1027,22 @@ void handleConfigLoraPost() {
   unsigned long bw = (unsigned long)server.arg("bw").toInt();
   uint8_t sf = (uint8_t)server.arg("sf").toInt();
   uint8_t cr = (uint8_t)server.arg("cr").toInt();
+  // hasArg kontrolu: 0 dBm GECERLI bir deger oldugundan, "txpower" alani hic
+  // gonderilmemisse (orn. dogrudan API cagrisi) bunu deger araliginin disinda
+  // olmasina bakarak ayirt edemeyiz - bkz. handleConfigLoraGet()/lora_radio.cpp'deki ayni not.
+  int8_t txPower = server.hasArg("txpower") ? (int8_t)server.arg("txpower").toInt() : 22;
+  uint8_t ocp = (uint8_t)server.arg("ocp").toInt();
+
+  if (txPower < -9 || txPower > 22) txPower = 22;
+  if (ocp == 0 || ocp > 140) ocp = 140;
 
   char buf[16];
   snprintf(buf, sizeof(buf), "%ld", freqKhz); bool changed = loraEepromWriteStringSafe(EEPROM_ADDR_LORAFREQ, buf, EEPROM_LEN_LORAFREQ);
   snprintf(buf, sizeof(buf), "%lu", bw);       changed |= loraEepromWriteStringSafe(EEPROM_ADDR_BANDWIDTH, buf, EEPROM_LEN_BANDWIDTH);
   snprintf(buf, sizeof(buf), "%u", sf);        changed |= loraEepromWriteStringSafe(EEPROM_ADDR_SPREADING, buf, EEPROM_LEN_SPREADING);
   snprintf(buf, sizeof(buf), "%u", cr);        changed |= loraEepromWriteStringSafe(EEPROM_ADDR_CODINGRATE, buf, EEPROM_LEN_CODINGRATE);
+  snprintf(buf, sizeof(buf), "%d", txPower);   changed |= loraEepromWriteStringSafe(EEPROM_ADDR_TXPOWER, buf, EEPROM_LEN_TXPOWER);
+  snprintf(buf, sizeof(buf), "%u", ocp);       changed |= loraEepromWriteStringSafe(EEPROM_ADDR_OCP, buf, EEPROM_LEN_OCP);
   if (changed) EEPROM.commit();
 
   Serial.println(F("[Web] LoRa ayarlari kaydedildi."));
@@ -861,6 +1195,7 @@ void handleRestartPost() {
              "},4000);"
              "</script></div></body></html>");
   server.send(200, "text/html", html);
+  rebootDisplayRequested.store(true, std::memory_order_release);
   delay(300);
   ESP.restart();
 }
@@ -927,22 +1262,46 @@ void handleFirmwareUpdateGet() {
              "document.getElementById('ub').disabled=true;"
              "var xhr=new XMLHttpRequest();"
              "xhr.open('POST','/lora/update');"
+             "var lastPct=0,lastProgMs=Date.now();"
              "xhr.upload.onprogress=function(e){"
-             "if(e.lengthComputable){var p=Math.round(e.loaded/e.total*100);pb.style.width=p+'%';pc.textContent=p+'%';}"
+             "if(e.lengthComputable){lastPct=Math.round(e.loaded/e.total*100);pb.style.width=lastPct+'%';pc.textContent=lastPct+'%';}"
+             "lastProgMs=Date.now();"
              "};"
+             // ESP32'nin kendi AP'si uzerinden buyuk bir .bin dosyasi (genelde 1MB+) 15
+             // saniyeden cok daha uzun surebilir - eskiden sabit xhr.timeout=15000 kullanilinca
+             // yukleme %7 gibi erken bir noktada KESILIYOR ama ontimeout bunu HER ZAMAN basari
+             // sayip "Guncelleme Tamamlandi" gosteriyordu (asil dosyanin cogu hic gitmemisken).
+             // Simdi sabit sure limiti yok; bunun yerine asagidaki bekci (watchdog) SADECE
+             // gercekten tikanma (20sn'dir hic ilerleme yok) durumunda hata gosterir.
+             "var stallTimer=setInterval(function(){"
+             "if(Date.now()-lastProgMs>20000){"
+             "clearInterval(stallTimer);xhr.abort();"
+             "document.getElementById('ub').disabled=false;"
+             "document.getElementById('res').innerHTML=\"<div class='card msg'><div class='ic' style='color:#dc2626'>&#10007;</div><h2 style='color:#dc2626'>Yukleme Tikandi!</h2><p>20 saniyedir ilerleme yok (son: %\"+lastPct+\"). Baglanti zayif olabilir, tekrar deneyin.</p></div>\";"
+             "}"
+             "},2000);"
              "xhr.onload=function(){"
+             "clearInterval(stallTimer);"
              "if(xhr.getResponseHeader('X-Update-Result')==='ok'){"
              "waitForDeviceThenGoHome();"
              "}else{"
+             "document.getElementById('ub').disabled=false;"
              "document.getElementById('res').innerHTML=xhr.responseText;"
              "}"
              "};"
-             // Cihaz, cevabi tam gonderemeden restart ederse XHR hata/timeout ile
-             // sonuclanabilir - bu da cogu zaman yuklemenin asilinda basarili oldugu
-             // anlamina gelir (Update.end() tetiklenmis, restart baslamis demektir).
-             "xhr.onerror=waitForDeviceThenGoHome;"
-             "xhr.ontimeout=waitForDeviceThenGoHome;"
-             "xhr.timeout=15000;"
+             // Cihaz, cevabi tam gonderemeden restart ederse XHR hata ile sonuclanabilir -
+             // ama bu SADECE yukleme %100'e ulastiktan SONRA gercek bir basari isareti olur.
+             // Yukleme daha tamamlanmadan (orn. baglanti koptugu icin) gelen bir hata ASLA
+             // basari sayilmamali - aksi halde kullanici yarim kalmis bir firmware'in
+             // basariyla yuklendigini sanip cihazi kullanmaya devam eder.
+             "xhr.onerror=function(){"
+             "clearInterval(stallTimer);"
+             "if(lastPct>=100){waitForDeviceThenGoHome();}"
+             "else{"
+             "document.getElementById('ub').disabled=false;"
+             "document.getElementById('res').innerHTML=\"<div class='card msg'><div class='ic' style='color:#dc2626'>&#10007;</div><h2 style='color:#dc2626'>Yukleme Basarisiz!</h2><p>Baglanti %\"+lastPct+\"'te koptu, dosyanin tamami gitmedi. Tekrar deneyin.</p></div>\";"
+             "}"
+             "};"
              "xhr.send(fd);"
              "}"
              "</script></body></html>");
@@ -980,6 +1339,16 @@ void handleFirmwareUpload() {
   HTTPUpload& upload = server.upload();
   if (upload.status == UPLOAD_FILE_START) {
     Serial.printf("[Firmware] Yukleme basladi: %s\n", upload.filename.c_str());
+    // ota_in_progress ARTIK burada set ediliyor - eskiden hicbir yerde true yapilmiyordu,
+    // bu yuzden networkTask/Lora_main.cpp'deki "OTA surerken agir isleri atla" korumasi
+    // (GPS/beacon/bulten/TX kuyrugu/IS-gate kuyrugu vb.) fiilen HIC calismiyordu. Bu
+    // islerin yukleme sirasinda server.handleClient() ile CPU/ag icin yarismasi, ozellikle
+    // ev WiFi'sinde (AP moduna gore daha fazla arka plan trafigi/gecikme oldugundan)
+    // transferin ortasinda tikanmasina yol aciyordu.
+    ota_in_progress = true;
+    otaStartMillis = millis();
+    loraShowOtaUploadingScreen(); // OLED'de "Yazilim Yukleniyor" goster - upload boyunca ana dongu bloke olacagi icin DOGRUDAN burada cagrilmali
+    pauseContinuousAdc(); // AFSK'nin DMA/ADC kaynagini flash yazimi suresince serbest birak
     if (!Update.begin(UPDATE_SIZE_UNKNOWN)) {
       Update.printError(Serial);
     }
@@ -988,10 +1357,12 @@ void handleFirmwareUpload() {
       Update.printError(Serial);
     }
   } else if (upload.status == UPLOAD_FILE_END) {
+    ota_in_progress = false;
     if (Update.end(true)) {
       Serial.printf("[Firmware] Tamamlandi: %u byte\n", upload.totalSize);
     } else {
       Update.printError(Serial);
+      resumeContinuousAdc(); // Basarisiz oldu, cihaz restart ETMEYECEK - ADC'yi geri ac
     }
   }
 }
@@ -1099,10 +1470,14 @@ void handleApiBackup() {
   char lbw[EEPROM_LEN_BANDWIDTH+1]={0}; loraEepromReadStringSafe(EEPROM_ADDR_BANDWIDTH, lbw, EEPROM_LEN_BANDWIDTH);
   char lsf[EEPROM_LEN_SPREADING+1]={0}; loraEepromReadStringSafe(EEPROM_ADDR_SPREADING, lsf, EEPROM_LEN_SPREADING);
   char lcr[EEPROM_LEN_CODINGRATE+1]={0}; loraEepromReadStringSafe(EEPROM_ADDR_CODINGRATE, lcr, EEPROM_LEN_CODINGRATE);
+  char ltp[EEPROM_LEN_TXPOWER+1]={0}; loraEepromReadStringSafe(EEPROM_ADDR_TXPOWER, ltp, EEPROM_LEN_TXPOWER);
+  char loc[EEPROM_LEN_OCP+1]={0}; loraEepromReadStringSafe(EEPROM_ADDR_OCP, loc, EEPROM_LEN_OCP);
   json += "    \"lora_freq\": \"" + loraHtmlAttrEscape(lfq) + "\",\n";
   json += "    \"lora_bw\": " + String(atoi(lbw)) + ",\n";
   json += "    \"lora_sf\": " + String(atoi(lsf)) + ",\n";
   json += "    \"lora_cr\": " + String(atoi(lcr)) + ",\n";
+  json += "    \"lora_txpower\": " + String(atoi(ltp)) + ",\n";
+  json += "    \"lora_ocp\": " + String(atoi(loc)) + ",\n";
 
   // Kara Liste
   char blk[EEPROM_LEN_BLACKLIST+1]={0}; loraEepromReadStringSafe(EEPROM_ADDR_BLACKLIST, blk, EEPROM_LEN_BLACKLIST);
@@ -1196,11 +1571,14 @@ void handleApiRestore() {
   snprintf(buf, sizeof(buf), "%d", jsonInt("lora_bw", 125)); loraEepromWriteStringSafe(EEPROM_ADDR_BANDWIDTH, buf, EEPROM_LEN_BANDWIDTH);
   snprintf(buf, sizeof(buf), "%d", jsonInt("lora_sf", 12)); loraEepromWriteStringSafe(EEPROM_ADDR_SPREADING, buf, EEPROM_LEN_SPREADING);
   snprintf(buf, sizeof(buf), "%d", jsonInt("lora_cr", 5)); loraEepromWriteStringSafe(EEPROM_ADDR_CODINGRATE, buf, EEPROM_LEN_CODINGRATE);
+  snprintf(buf, sizeof(buf), "%d", jsonInt("lora_txpower", 22)); loraEepromWriteStringSafe(EEPROM_ADDR_TXPOWER, buf, EEPROM_LEN_TXPOWER);
+  snprintf(buf, sizeof(buf), "%d", jsonInt("lora_ocp", 140)); loraEepromWriteStringSafe(EEPROM_ADDR_OCP, buf, EEPROM_LEN_OCP);
 
   EEPROM.commit();
   Serial.println("[WEB] Ayarlar yedekten geri yuklendi, yeniden baslatiliyor.");
   
   server.send(200, "text/html", "<span style='color:#059669'>Basarili! Cihaz yeniden basliyor...</span>");
+  rebootDisplayRequested.store(true, std::memory_order_release);
   delay(1000);
   ESP.restart();
 }
@@ -1212,7 +1590,10 @@ void setupDashboard() {
   // rotasiyla CAKISIRDI.
   server.on("/lora", HTTP_GET, handleDashboardRoot);
   server.on("/lora/api/stats", HTTP_GET, handleApiStats);
+  server.on("/lora/api/compass", HTTP_GET, handleApiCompass);
   server.on("/lora/api/packets", HTTP_GET, handleApiPackets);
+  server.on("/lora/api/testtx", HTTP_POST, handleApiTestTx);
+  server.on("/lora/api/teststatus", HTTP_GET, handleApiTestTxStatus);
   server.on("/lora/config", HTTP_GET, handleConfigRedirect);
   server.on("/lora/config/istasyon", HTTP_GET, handleConfigIstasyonGet);
   server.on("/lora/config/lora", HTTP_GET, handleConfigLoraGet);

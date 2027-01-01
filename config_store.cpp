@@ -1,6 +1,7 @@
 #include "Lora_globals.h"
 #include <ctype.h>
 #include <string.h>
+#include "eeprom_mutex.h"
 
 /* Donus degeri, en az bir byte'in gercekten degistigini (dolayisiyla
  * EEPROM.commit() cagirmaya deger oldugunu) belirtir. EEPROM.write() emulated
@@ -10,6 +11,8 @@
  * flash'a gercekten commit edilmez - emulated EEPROM'un sinirli yazma
  * dongusu (~100k) omrunu uzatir. */
 bool loraEepromWriteStringSafe(uint16_t addr, const char* str, uint8_t maxLen) {
+  eepromLock(); // AFSK tarafinin (eeprom_store.cpp) ayni EEPROM blob'una es zamanli
+                // erisimiyle yarisa girmesin (bkz. eeprom_mutex.h)
   bool changed = false;
   for (uint8_t i = 0; i < maxLen; i++) {
     uint8_t newByte = (uint8_t)str[i];
@@ -19,10 +22,12 @@ bool loraEepromWriteStringSafe(uint16_t addr, const char* str, uint8_t maxLen) {
     }
     if (str[i] == '\0') break;
   }
+  eepromUnlock();
   return changed;
 }
 
 void loraEepromReadStringSafe(uint16_t addr, char* buffer, uint8_t maxLen) {
+  eepromLock();
   for (uint8_t i = 0; i < maxLen; i++) {
     uint8_t val = EEPROM.read(addr + i);
     if (val == 0 || val == 0xFF) {
@@ -32,6 +37,7 @@ void loraEepromReadStringSafe(uint16_t addr, char* buffer, uint8_t maxLen) {
     buffer[i] = (char)val;
   }
   buffer[maxLen] = '\0';
+  eepromUnlock();
 }
 
 /* Aktif WiFi modunu EEPROM'dan oku: 0=Ev (statik IP destekli), 1=GSM (DHCP).
@@ -41,12 +47,13 @@ uint8_t readWifiMode() {
   return (mode == 1) ? 1 : 0;
 }
 
-/* Calisma modunu EEPROM'dan oku: 0=Sadece I-Gate, 1=Sadece Digipeat, 2=Ikisi de.
- * Gecersiz/hic ayarlanmamis deger (0xFF) varsayilan olarak 2 (Ikisi de) sayilir -
- * eski cihazlarda EEPROM'da bu alan hic yazilmamis olabilir, mevcut davranisi bozmaz. */
+/* Calisma modunu EEPROM'dan oku: 0=Sadece I-Gate, 1=Sadece Digipeat, 2=Ikisi de,
+ * 3=I-Gate (AFSK Cagrisiyla Gate Et). Gecersiz/hic ayarlanmamis deger (0xFF)
+ * varsayilan olarak 2 (Ikisi de) sayilir - eski cihazlarda EEPROM'da bu alan hic
+ * yazilmamis olabilir, mevcut davranisi bozmaz. */
 uint8_t readOpMode() {
   uint8_t mode = EEPROM.read(EEPROM_ADDR_OPMODE);
-  return (mode <= 2) ? mode : 2;
+  return (mode <= 3) ? mode : 2;
 }
 
 /* Basindaki/sonundaki bosluklari kaldirir ve buyuk harfe cevirir - yerinde,
@@ -70,18 +77,7 @@ static void normalizeCallToken(char* s) {
  * (orn. "TA1ABC"), o kok cagri isaretinin TUM SSID'lerini de kapsar
  * (TA1ABC-9 "TA1ABC" girisiyle eslesir); SSID'li bir kayit (orn. "TA1ABC-9")
  * sadece tam o SSID ile eslesir. */
-bool isCallsignBlacklisted(const char* callsign) {
-  if (!callsign || strlen(callsign) == 0) return false;
-
-  char listBuf[EEPROM_LEN_BLACKLIST + 1] = {0};
-  loraEepromReadStringSafe(EEPROM_ADDR_BLACKLIST, listBuf, EEPROM_LEN_BLACKLIST);
-  if (strlen(listBuf) == 0) return false;
-
-  char call[EEPROM_LEN_CALLSIGN + 4] = {0};
-  strncpy(call, callsign, sizeof(call) - 1);
-  normalizeCallToken(call);
-  size_t callLen = strlen(call);
-
+static bool matchesBlacklist(char* listBuf, const char* call, size_t callLen) {
   char* saveptr = nullptr;
   char* tok = strtok_r(listBuf, ",", &saveptr);
   while (tok != nullptr) {
@@ -98,6 +94,34 @@ bool isCallsignBlacklisted(const char* callsign) {
     }
     tok = strtok_r(nullptr, ",", &saveptr);
   }
+  return false;
+}
+
+/* AFSK tarafinin kendi (ayri EEPROM alaninda/web sayfasinda tutulan) kara listesi -
+ * bkz. Afsk_globals.h / 1200Baud_AFSK_LORA_APRS_I_Gate_v1.0.1.ino: isBlacklisted().
+ * Tek istasyonda iki radyo oldugundan, operator bir istasyonu bir taraftan
+ * engelleyince otomatik olarak diger taraftan da engellenmesini bekler - bu yuzden
+ * isCallsignBlacklisted() (LoRa girisi) burada AFSK listesini de kontrol eder. */
+extern String blacklist_calls;
+
+bool isCallsignBlacklisted(const char* callsign) {
+  if (!callsign || strlen(callsign) == 0) return false;
+
+  char call[EEPROM_LEN_CALLSIGN + 4] = {0};
+  strncpy(call, callsign, sizeof(call) - 1);
+  normalizeCallToken(call);
+  size_t callLen = strlen(call);
+
+  char listBuf[EEPROM_LEN_BLACKLIST + 1] = {0};
+  loraEepromReadStringSafe(EEPROM_ADDR_BLACKLIST, listBuf, EEPROM_LEN_BLACKLIST);
+  if (strlen(listBuf) > 0 && matchesBlacklist(listBuf, call, callLen)) return true;
+
+  if (blacklist_calls.length() > 0) {
+    char afskListBuf[EEPROM_LEN_BLACKLIST + 1] = {0};
+    strncpy(afskListBuf, blacklist_calls.c_str(), sizeof(afskListBuf) - 1);
+    if (matchesBlacklist(afskListBuf, call, callLen)) return true;
+  }
+
   return false;
 }
 

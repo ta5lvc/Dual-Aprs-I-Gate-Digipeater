@@ -1,7 +1,20 @@
 #include "web_dashboard.h"
-#include <Update.h>
+#include "eeprom_mutex.h"
+#include <LittleFS.h>
 
 WebServer server(80);
+
+// DAR (narrow) extern: LoRa/AFSK paylasilan fiziksel OLED'e "Paket Alma PEAK Ayar"
+// kartina tiklandi bildirimi koprusu - afskRxDisplayPending ile AYNI gerekceyle
+// (bkz. afsk_modem.cpp'deki ayni desen notu) Lora_globals.h TAMAMEN include edilmiyor,
+// sadece bu sembolun gercek tanimina (globals.cpp) linker seviyesinde baglanan dar
+// bildirim kullaniliyor.
+extern std::atomic<bool> afskPeakAdjustRequested;
+
+// DAR (narrow) extern: web'den bir "yeniden baslat" komutu geldiginde ESP.restart()'tan
+// ONCE true yapilir, loraTask bunu gorup paylasilan OLED'de "Yeniden Baslatiliyor..."
+// yazisini gosterir - afskPeakAdjustRequested ile AYNI gerekceyle dar bildirim kullanilir.
+extern std::atomic<bool> rebootDisplayRequested;
 
 // ============================================================
 // WEB ARAYUZU KIMLIK DOGRULAMASI (HTTP Basic Auth)
@@ -22,19 +35,18 @@ static bool checkWebAuth() {
     return true;
 }
 
-// OTA upload chunk handler icin: upload akisi ortasinda server.send()/401 gonderilemez
-// (WebServer kutuphanesi upload handler'in yanit gondermesini beklemez), bu yuzden burada
-// sadece sessizce true/false donen bir kontrol kullanilir - asil 401 yaniti asagidaki
-// tamamlanma (completion) handler'inda gonderilir.
+// Upload (multipart) callback'lerinde server.requestAuthentication() guvenilir calismaz
+// (yanit govdesi akis ortasinda gonderilemez) - bu yuzden sessizce (401 gondermeden)
+// sadece true/false donen bir varyant kullanilir, bkz. /api/icon_upload.
 static bool checkWebAuthSilent() {
     if (ap_pass.length() < 8) return true;
     return server.authenticate("admin", ap_pass.c_str());
 }
 
-// OTA upload'in chunk handler'inda (UPLOAD_FILE_START) belirlenip, hem sonraki chunk'larda
-// hem de tamamlanma handler'inda kontrol edilir - yetkisiz bir yukleme Update.begin()'e
-// dahi ulasmadan engellenir.
-static bool otaUploadAuthorized = false;
+// /api/icon_upload icin paylasilan durum: upload (parca parca) callback'i ile tamamlanma
+// callback'i ARASINDA bilgi tasimak icin (ikisi de ayri lambda, state paylasmaz).
+static bool iconUploadError = false;
+static bool iconAltUploadError = false; // Alternatif tablo ('\') sprite yuklemesi icin - bkz. /api/icon_alt_upload
 
 // ============================================================
 // WEB HELPER FUNCTIONS
@@ -110,11 +122,11 @@ String jsStrEscape(String s) {
 }
 
 String navBar(String active) {
-    String h = "<nav><a class='brand' href='/'>&#128225; ESP32 APRS I-GATE</a><div class='nl'>";
+    String h = "<nav><a class='brand' href='/'>&#128225; SAYHA Dual Aprs I-Gate</a><div class='nl'>";
     h += "<a href='/'"; if(active=="dash") h += " class='on'"; h += ">Dashboard</a>";
     h += "<a href='/bulletin'"; if(active=="bln") h += " class='on'"; h += ">Bulten</a>";
     h += "<a href='/config'"; if(active=="cfg") h += " class='on'"; h += ">Ayarlar</a>";
-    h += "<a href='/update'"; if(active=="ota") h += " class='on'"; h += ">Firmware</a>";
+    h += "<a href='/lora/update'>Firmware</a>";
     h += "<a href='/reboot' onclick='return confirm(\"Yeniden basla?\")' style='color:#dc2626'>Reboot</a>";
     h += "<a href='/lora'>&#128225; LoRa Dashboard</a>";
     h += "</div></nav>";
@@ -141,6 +153,12 @@ String configSubNav(String active) {
 
 void setupWeb() {
 
+    // ---- PUSULA IKONLARI (statik dosya sunumu) ----
+    // data/icons/*.png (32x32, LittleFS'e onceden yuklenmis - bkz. .ino LittleFS.begin() notu).
+    // Auth gerektirmez (statik gorsel, hassas veri degil) - checkWebAuth() ile korunan
+    // diger rotalardan farkli olarak dogrudan serveStatic kullanilir.
+    server.serveStatic("/icons/", LittleFS, "/icons/");
+
     // ---- DASHBOARD ----
     server.on("/", HTTP_GET, []() {
         if (!checkWebAuth()) return;
@@ -153,6 +171,24 @@ void setupWeb() {
         // boylece rxSuccessPct + crcOfRxPct HER ZAMAN %100 eder.
         float crcOfRxPct = (totalRxCrc > 0) ? ((float)crcErrorCount / (float)totalRxCrc * 100.0f) : 0.0f;
         float rxSuccessPct = (totalRxCrc > 0) ? ((float)rxCount / (float)totalRxCrc * 100.0f) : 100.0f;
+        // RX paket orani (dakika basina): calisma suresi 1 dk'dan kisaysa (yeni acilmis
+        // cihaz) 1 dk'ya sabitlenir, aksi halde ilk dakikalarda anlamsiz sekilde yuksek
+        // (orn. "60 pk/dk") bir oran gosterilir.
+        uint32_t upMinutes = millis() / 60000;
+        if (upMinutes < 1) upMinutes = 1;
+        float rxRatePerMin = (float)rxCount / (float)upMinutes;
+        // Hata Ayiklama (Debug) kartlari sadece gelistiricinin kendi istasyonunda
+        // gorunsun istendi: EEPROM'daki cagri isareti "TA5LVC-12" gibi tire+SSID ile
+        // kayitli oldugundan, tire'den ONCEKI kisim ("TA5LVC") buyuk/kucuk harf
+        // duyarsiz karsilastirilir. Eslesme yoksa Test Modu ve Bos Heap DISINDAKI
+        // tum debug kartlari gizlenir (kullaniciya gosterilmez).
+        String callsignBase = aprs_callsign;
+        int dashIdx = callsignBase.indexOf('-');
+        if (dashIdx != -1) callsignBase = callsignBase.substring(0, dashIdx);
+        callsignBase.trim();
+        callsignBase.toUpperCase();
+        bool showDebugCards = (callsignBase == "TA5LVC");
+        String dbgCardStyle = showDebugCards ? "" : "display:none;";
         String html = "<!DOCTYPE html><html lang='tr'><head><meta charset='UTF-8'>"
                       "<meta name='viewport' content='width=device-width,initial-scale=1'>"
                       "<title>Dashboard</title>" + commonCSS() + "</head><body>" + navBar("dash") +
@@ -161,7 +197,7 @@ void setupWeb() {
                       "<div class='card'><div class='sv' id='srx'>" + String(rxCount) + "</div><div class='sl'>RX Paket</div><div style='font-size:11.5px;color:#059669;margin-top:4px;font-weight:600' id='srxsub'>Basari: %" + String(rxSuccessPct, 1) + "</div></div>"
                       "<div class='card'><div class='sv' id='stx'>" + String(txCount) + "</div><div class='sl'>TX Paket</div></div>"
                       "<div class='card'><div class='sv' id='sdg'>" + String(digipeatCount) + "</div><div class='sl'>Digipeated</div></div>"
-                      "<div class='card'><div class='sv' id='sup' style='font-size:18px;padding-top:6px'>" + getUptimeString() + "</div><div class='sl'>Uptime</div></div>"
+                      "<div class='card'><div class='sv' id='sup' style='font-size:18px;padding-top:6px'>" + getUptimeString() + "</div><div class='sl'>Uptime</div><div style='font-size:11.5px;color:#2563eb;margin-top:4px;font-weight:600' id='supsub'>RX Orani: " + String(rxRatePerMin, 1) + " pk/dk</div></div>"
                       "</div>"
                       "<h2 style='font-size:14px;color:#64748b;margin-bottom:12px;text-transform:uppercase;letter-spacing:1px'>&#127925; Canli Sinyal Seviyesi (Telsiz Ses Ayari)</h2>"
                       "<div class='card' id='sigcard' style='margin-bottom:16px;transition:box-shadow .2s,border-color .2s'>"
@@ -218,6 +254,61 @@ void setupWeb() {
                       "<canvas id='sigwf' width='600' height='40' style='width:100%;height:40px;display:block;margin-top:4px;border-radius:6px;image-rendering:pixelated'></canvas>"
                       "</div>"
                       "</div>"
+                      // Pusula karti: en son konum bilgisi iceren paketin bize gore yonu/mesafesi -
+                      // OLED'deki loraDrawOledPageCompass() ile AYNI mantik (Haversine mesafe +
+                      // ilk-yon/bearing formulu), ama RF'ten gelen HERHANGI bir istasyon icin
+                      // (rx_history'deki en son hasPos=true kayit, bkz. /api/compass).
+                      "<div class='card' id='compasscard' style='margin-bottom:16px;border:2px solid #0ea5e9;background:linear-gradient(135deg,#f0f9ff 0%,#e0f2fe 60%,#f8fafc 100%);overflow:hidden'>"
+                      "<div style='display:flex;justify-content:space-between;align-items:center;margin-bottom:10px'>"
+                      "<span style='font-size:14px;color:#0369a1;font-weight:700;text-transform:uppercase;letter-spacing:.5px'>&#129517; Son Duyulan Aprs Paketi</span>"
+                      "<span id='cpsym' style='font-family:monospace;font-size:13px;font-weight:700;background:#e2e8f0;color:#334155;padding:2px 8px;border-radius:6px;display:none'>-</span>"
+                      "</div>"
+                      "<div id='cpempty' style='color:#94a3b8;font-size:13.5px;text-align:center;padding:14px 0'>Henuz konum iceren bir paket alinmadi (veya kendi konumumuz tanimli degil)</div>"
+                      "<div id='cpbody' style='display:none'>"
+                      "<div style='display:flex;align-items:center;gap:18px;flex-wrap:wrap'>"
+                      "<canvas id='cpcanvas' width='160' height='160' style='flex:0 0 auto;filter:drop-shadow(0 3px 6px rgba(15,23,42,.15))'></canvas>"
+                      "<div style='flex:1;min-width:150px'>"
+                      "<div style='display:flex;align-items:center;gap:8px'>"
+                      // Sprite sheet yontemi: tek PNG (data/icons/sprite.png, 16x6 hucre, hucre basina
+                      // 32x32) - LittleFS'in 4KB blok boyutu yuzunden 96 ayri kucuk dosya 128KB'lik
+                      // bolumu tasiriyordu (her dosya en az bir blok=4KB kapliyordu). Tek dosyada
+                      // background-position ile ilgili hucre gosterilir, dosya/blok israfi olmaz.
+                      // NOT: border-radius:50% (daire) KULLANILMAZ - ikonlar kare oldugu icin
+                      // daire maskesi koseleri kirpip ikonun bir kismini gizliyordu. Hafif
+                      // yuvarlatilmis kare ile ikonun TAMAMI gorunur kalir.
+                      // margin-left/top:2px - cercevenin KENDISINI kaydirir (gosterilen sprite
+                      // hucresi/background-position SABIT kalir, sadece kutunun ekrandaki konumu degisir).
+                      // NOT: genel '*{box-sizing:border-box}' kurali (bkz. commonCSS()) width/height'i
+                      // BORDER DAHIL sayar - 33px'ten 2px'lik border'i (her iki kenardan 2px=4px) dusunce
+                      // gercek icerik alani 29px kaliyordu, oysa sprite hucresi 32x32 - bu da ikonun
+                      // kutu icinde kayik/bosluklu gorunmesine (TAM ORTALANAMAMIS) yol aciyordu. 36px
+                      // kullanilinca (36-4=32) icerik alani TAM hucre boyutuyla esitlenip kirpilma/kayma
+                      // sifirlaniyor.
+                      "<div id='cpicon' style='position:relative;width:36px;height:36px;margin-left:4px;margin-top:4px;display:none;image-rendering:pixelated;border-radius:6px;border:2px solid #bae6fd;background-color:#fff;background-image:url(/icons/sprite.png);background-repeat:no-repeat'>"
+                      // Overlay rozeti (orn. "W#" paketindeki 'W'): ikonun TAM ORTASINDA,
+                      // kucuk beyaz zeminli bir harf - gercek APRS istemcilerindeki overlay
+                      // gosterimiyle AYNI yerlesim (bkz. /api/compass'taki "ovl" alani notu).
+                      // Cerceve rengi #bae6fd - ikon kutusunun KENDI cercevesiyle (cpicon'daki
+                      // border rengiyle) AYNI, boylece rozet ikonla bir butun gibi gorunur.
+                      // Zemin rengi BEYAZ (#fff) - ikon kutusunun kendi zemin rengiyle (cpicon'daki
+                      // background-color:#fff) AYNI, boylece rozetin zemini ikonun ETRAFINDAKI
+                      // beyaz alanla kaynasir (mavi zemin yildiz/ikon rengiyle CARPISIYORDU).
+                      // Cerceve (#bae6fd) ise ikon kutusunun KENDI border rengiyle ayni kalir.
+                      "<span id='cpovl' style='position:absolute;top:50%;left:50%;transform:translate(-50%,-50%);width:14px;height:14px;background:#fff;color:#0f172a;font-size:10px;font-weight:800;line-height:1;border-radius:50%;border:1px solid #bae6fd;display:none;align-items:center;justify-content:center'></span>"
+                      "</div>"
+                      "<div style='font-size:18px;font-weight:800;color:#0f172a' id='cpcall'>-</div>"
+                      "</div>"
+                      "<div style='display:inline-flex;align-items:center;gap:6px;margin-top:6px;background:linear-gradient(90deg,#2563eb,#0ea5e9);color:#fff;font-weight:700;font-size:13px;padding:4px 12px;border-radius:20px;box-shadow:0 2px 5px rgba(37,99,235,.35)' id='cpdist'>-</div>"
+                      "<div style='font-size:12.5px;color:#475569;margin-top:8px;word-break:break-word;border-left:3px solid #bae6fd;padding-left:8px;font-style:italic' id='cpcmt'></div>"
+                      "<div style='font-size:11px;color:#94a3b8;margin-top:8px' id='cptime'></div>"
+                      "</div>"
+                      "</div>"
+                      "</div>"
+                      "</div>"
+                      "<div class='card' id='peakadjcard' style='margin-bottom:16px;border:2px solid #0ea5e9;background:#f0f9ff;cursor:pointer;text-align:center' onclick='peakAdjust()'>"
+                      "<div style='font-size:15px;font-weight:700;color:#0369a1'>&#128266; Paket Alma PEAK Ayar</div>"
+                      "<div style='font-size:12.5px;color:#0c4a6e;margin-top:4px' id='peakadjsub'>Tikla: Cihazin OLED ekraninda 60sn boyunca canli sinyal cubugu gosterilir (telsiz yaninda ayar yaparken kullanisli)</div>"
+                      "</div>"
                       "<div class='card' id='aicard' style='margin-bottom:16px;border:2px solid #8b5cf6;background:linear-gradient(135deg,#faf5ff,#ede9fe);transition:all .3s'>"
                       "<div style='display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px'>"
                       "<div style='display:flex;align-items:center;gap:8px'>"
@@ -244,14 +335,15 @@ void setupWeb() {
                       "</div>"
                       "<h2 style='font-size:14px;color:#64748b;margin-bottom:12px;text-transform:uppercase;letter-spacing:1px'>Hata Ayiklama (Debug)</h2>"
                       "<div class='g4'>"
-                      "<div class='card' style='border:2px solid #ef4444;background:#fef2f2'><div class='sv' id='scrc' style='color:#b91c1c'>" + String(crcErrorCount) + "</div><div class='sl'>CRC Hatali Paket</div><div style='font-size:11.5px;color:#991b1b;margin-top:4px;font-weight:600' id='scrcsub'>Toplamin %" + String(crcOfRxPct, 1) + "'i</div></div>"
-                      "<div class='card' style='border:2px solid #e11d48;background:#fff1f2'><div class='sv' id='scrcratio' style='color:#be123c'>%" + String(crcOfRxPct, 1) + "</div><div class='sl'>CRC / Toplam Orani</div><div style='font-size:11.5px;color:#9f1239;margin-top:4px' id='scrcratiosub'>" + String(crcErrorCount) + " CRC / " + String(totalRxCrc) + " Toplam</div></div>"
-                      "<div class='card' style='border:2px solid #fb923c;background:#fff7ed'><div class='sv' id='ssync' style='color:#c2410c'>" + String(syncAbortCount) + "</div><div class='sl'>Senkron Kaybi</div></div>"
-                      "<div class='card' style='border:2px solid #fb923c;background:#fff7ed'><div class='sv' id='sfrm' style='color:#c2410c'>" + String(frameAbortCount) + "</div><div class='sl'>Cerceve Tasmasi</div></div>"
-                      "<div class='card' style='border:2px solid #fbbf24;background:#fffbeb'><div class='sv' id='sclip' style='color:#b45309'>" + String(audioClipCount) + "</div><div class='sl'>Ses Kirpilmasi (Clip)</div></div>"
-                      "<div class='card' style='border:2px solid #fbbf24;background:#fffbeb'><div class='sv' id='smiss' style='color:#b45309'>" + String(missedSampleCount) + "</div><div class='sl'>Kacan Ornek (Gorev Gecikmesi)</div></div>"
-                      "<div class='card' id='mbcard' style='border:2px solid #fbbf24;background:#fffbeb;cursor:pointer' onclick='resetBurst()' title='Sifirlamak icin tikla'><div class='sv' id='smaxb' style='color:#b45309'>" + String(maxMissedBurst) + "</div><div class='sl'>En Uzun Tek Donma (Ornek, Kalici Kayit)</div></div>"
-                      "<div class='card' style='border:2px solid #a78bfa;background:#f5f3ff'><div class='sv' id='sbl' style='color:#6d28d9'>" + String(blacklistBlockedCount) + "</div><div class='sl'>Kara Liste Engeli</div></div>"
+                      "<div class='card' style='" + dbgCardStyle + "border:2px solid #ef4444;background:#fef2f2'><div class='sv' id='scrc' style='color:#b91c1c'>" + String(crcErrorCount) + "</div><div class='sl'>CRC Hatali Paket</div><div style='font-size:11.5px;color:#991b1b;margin-top:4px;font-weight:600' id='scrcsub'>Toplamin %" + String(crcOfRxPct, 1) + "'i</div></div>"
+                      "<div class='card' style='" + dbgCardStyle + "border:2px solid #e11d48;background:#fff1f2'><div class='sv' id='scrcratio' style='color:#be123c'>%" + String(crcOfRxPct, 1) + "</div><div class='sl'>CRC / Toplam Orani</div><div style='font-size:11.5px;color:#9f1239;margin-top:4px' id='scrcratiosub'>" + String(crcErrorCount) + " CRC / " + String(totalRxCrc) + " Toplam</div></div>"
+                      "<div class='card' style='" + dbgCardStyle + "border:2px solid #fb923c;background:#fff7ed'><div class='sv' id='ssync' style='color:#c2410c'>" + String(syncAbortCount) + "</div><div class='sl'>Senkron Kaybi</div></div>"
+                      "<div class='card' style='" + dbgCardStyle + "border:2px solid #fb923c;background:#fff7ed'><div class='sv' id='sfrm' style='color:#c2410c'>" + String(frameAbortCount) + "</div><div class='sl'>Cerceve Tasmasi</div></div>"
+                      "<div class='card' style='" + dbgCardStyle + "border:2px solid #fbbf24;background:#fffbeb'><div class='sv' id='sclip' style='color:#b45309'>" + String(audioClipCount) + "</div><div class='sl'>Ses Kirpilmasi (Clip)</div></div>"
+                      "<div class='card' style='" + dbgCardStyle + "border:2px solid #fbbf24;background:#fffbeb'><div class='sv' id='smiss' style='color:#b45309'>" + String(missedSampleCount) + "</div><div class='sl'>Kacan Ornek (Gorev Gecikmesi)</div></div>"
+                      "<div class='card' style='" + dbgCardStyle + "border:2px solid #fbbf24;background:#fffbeb'><div class='sv' id='sadcof' style='color:#b45309'>" + String(adcRingOverflowCount) + "</div><div class='sl'>ADC Halka Tasmasi (DMA)</div></div>"
+                      "<div class='card' id='mbcard' style='" + dbgCardStyle + "border:2px solid #fbbf24;background:#fffbeb;cursor:pointer' onclick='resetBurst()' title='Sifirlamak icin tikla'><div class='sv' id='smaxb' style='color:#b45309'>" + String(maxMissedBurst) + "</div><div class='sl'>En Uzun Tek Donma (Ornek, Kalici Kayit)</div></div>"
+                      "<div class='card' style='" + dbgCardStyle + "border:2px solid #a78bfa;background:#f5f3ff'><div class='sv' id='sbl' style='color:#6d28d9'>" + String(blacklistBlockedCount) + "</div><div class='sl'>Kara Liste Engeli</div></div>"
                       "<div class='card' id='btestcard' style='border:2px solid " + String(test_mode_en?"#34d399;background:#ecfdf5":"#94a3b8;background:#ffffff") + ";cursor:pointer' onclick='toggleTest()'><div class='sv' id='btest' style='font-size:20px;color:" + String(test_mode_en?"#059669":"#475569") + "'>" + String(test_mode_en?"Aktif":"Pasif") + "</div><div class='sl'>Test Modu (10sn RF TX)</div></div>"
                       "<div class='card' style='border:2px solid #94a3b8'><div class='sv' id='sheap' style='font-size:18px'>" + String(ESP.getFreeHeap() / 1024) + " KB</div><div class='sl'>Bos Heap (RAM)</div></div>"
                       "</div>"
@@ -274,7 +366,7 @@ void setupWeb() {
                       "</div>"
                       "<div class='card' style='padding:0;overflow:hidden'>"
                       "<div style='max-height:400px;overflow-y:auto'>"
-                      "<table class='ptable'><thead><tr><th style='width:40px'>#</th><th style='width:150px'>Zaman</th><th style='width:60px'>Durum</th><th>Paket Ä°cerigi</th></tr></thead>"
+                      "<table class='ptable'><thead><tr><th style='width:40px'>#</th><th style='width:150px'>Zaman</th><th style='width:60px'>Durum</th><th>Paket Icerigi</th></tr></thead>"
                       "<tbody id='pktbox'>"
                       "<tr><td colspan='4' style='text-align:center;padding:20px;color:#64748b'>Henuz paket alinmadi</td></tr>"
                       "</tbody></table>"
@@ -320,10 +412,12 @@ void setupWeb() {
                       "document.getElementById('stx').textContent=d.tx;"
                       "document.getElementById('sdg').textContent=d.dg;"
                       "document.getElementById('sup').textContent=d.up;"
+                      "document.getElementById('supsub').textContent='RX Orani: '+(d.rxrate!=null?d.rxrate:0)+' pk/dk';"
                       "document.getElementById('ssync').textContent=d.sync;"
                       "document.getElementById('sfrm').textContent=d.frm;"
                       "document.getElementById('sclip').textContent=d.clip;"
                       "document.getElementById('smiss').textContent=d.miss;"
+                      "document.getElementById('sadcof').textContent=d.adcof;"
                       "document.getElementById('smaxb').textContent=d.maxb;"
                       "document.getElementById('sbl').textContent=d.bl;"
                       "document.getElementById('sheap').textContent=Math.round(d.heap/1024)+' KB';"
@@ -353,6 +447,13 @@ void setupWeb() {
                       "if(!confirm('Kalici \"En Uzun Tek Donma\" kaydi sifirlansin mi?'))return;"
                       "fetch('/api/resetburst').then(r=>r.json()).then(d=>{document.getElementById('smaxb').textContent=d.maxb;});"
                       "}"
+                      "function peakAdjust(){"
+                      "var sub=document.getElementById('peakadjsub');"
+                      "fetch('/api/peakadjust').then(r=>r.json()).then(d=>{"
+                      "sub.textContent='OLED ekraninda gosteriliyor... (60sn)';"
+                      "setTimeout(function(){sub.textContent='Tikla: Cihazin OLED ekraninda 60sn boyunca canli sinyal cubugu gosterilir (telsiz yaninda ayar yaparken kullanisli)';},60000);"
+                      "}).catch(()=>{sub.textContent='Istek basarisiz, tekrar deneyin.';});"
+                      "}"
                       "var mc='" + aprs_callsign + "'.toUpperCase();"
                       // SSID'siz temel cagri isareti: TA5LVC-12 ile TA5LVC-7 gibi ayni operatorun
                       // farkli SSID varyantlarini da "benim istasyonum" sayabilmek icin (kara
@@ -368,11 +469,12 @@ void setupWeb() {
                       "function p(){fetch('/api/packets').then(r=>r.json()).then(d0=>{"
                       // Varsayilan: sadece BU cihazin kendi eylemi olan paketler (gate ettigi
                       // s==2 VEYA digipeat ettigi g==true). "CRC hatali paketleri de goster"
-                      // kutusu isaretliyse CRC hatali (s==0) paketler de listeye eklenir - Lokal
-                      // (s==1), gurultu ve yanki her zaman gizli kalir (bunlar zaten hicbir islem
-                      // gerektirmeyen/gecersiz kayitlardir).
+                      // kutusu isaretliyse CRC hatali (s==0) VE CRC dogrulanamayip yine de
+                      // yapisi gecerli oldugu icin islenen (s==5, "kurtarilan") paketler de
+                      // listeye eklenir - Lokal (s==1), gurultu ve yanki her zaman gizli kalir
+                      // (bunlar zaten hicbir islem gerektirmeyen/gecersiz kayitlardir).
                       "var showCrc=document.getElementById('showcrc').checked;"
-                      "var d=d0.filter(function(x){return x.s==2||x.g||(showCrc&&x.s==0);});"
+                      "var d=d0.filter(function(x){return x.s==2||x.g||(showCrc&&(x.s==0||x.s==5));});"
                       "var box=document.getElementById('pktbox');"
                       "document.getElementById('pkttotal').textContent='('+d.length+' paket)';"
                       "if(d.length==0){box.innerHTML=\"<tr><td colspan='4' style='text-align:center;padding:20px;color:#64748b'>Henuz gate/digipeat edilen paket yok</td></tr>\";return;}"
@@ -396,11 +498,17 @@ void setupWeb() {
                       "var badges='';"
                       "if(isEQ) badges='<span class=\"pg eq\">\\uD83D\\uDEA8 DEPREM</span>';"
                       "else{"
-                      "if(myGated) badges+='<span class=\"pg m\">â˜… APRS-IS\\'e Aktarildi</span>';"
+                      "if(myGated) badges+='<span class=\"pg m\">&#9733; APRS-IS\\'e Aktarildi</span>';"
                       "else if(gated) badges+='<span class=\"pg y\">APRS-IS\\'e Gate Edildi</span>';"
                       "if(dg) badges+=(badges?' ':'')+'<span class=\"pg d\">Digipeat Edildi</span>';"
+                      // Digipeat edildi ama gate edilmedi (ng alani bos degil) - sebebi fareyle
+                      // uzerine gelince (title tooltip) gorunen kucuk bir "?" rozetiyle gosterilir,
+                      // boylece Serial log'a bakmadan "neden gate edilmedi" sorusu aninda cevaplanir.
+                      "if(!gated && dg && d[i].ng) badges+=' <span class=\"pg\" style=\"background:#f1f5f9;color:#64748b;cursor:help\" title=\"Gate edilmedi: '+d[i].ng+'\">&#9432; Gate Yok: '+d[i].ng+'</span>';"
                       "if(d[i].ai) badges+=(badges?' ':'')+'<span class=\"pg\" style=\"background:#d1fae5;color:#059669\">&#10024; AI Kurtarilan</span>';"
+                      "if(d[i].bf) badges+=(badges?' ':'')+'<span class=\"pg\" style=\"background:#cffafe;color:#0e7490\">&#128295; Bit Onarildi (CRC Dogrulandi)</span>';"
                       "if(!badges && d[i].s==0) badges='<span class=\"pg e\">Bozuk Paket (CRC)</span>';"
+                      "if(!badges && d[i].s==5) badges='<span class=\"pg\" style=\"background:#fef3c7;color:#b45309\">&#9888; Kurtarildi (CRC Dogrulanamadi)</span>';"
                       "}"
                       "var cls=isEQ?'eqrow':(myGated?'myrow clickable':(gated?'gaterow clickable':(dg?'digirow':'')));"
                       "var rowcls=cls?(' class=\"'+cls+'\"'):'';"
@@ -422,7 +530,7 @@ void setupWeb() {
                       "if(d.dcd){led.style.background='#10b981';led.style.boxShadow='0 0 8px 2px rgba(16,185,129,0.7), inset 0 -2px 4px rgba(0,0,0,0.2)';}else{led.style.background='#475569';led.style.boxShadow='inset 0 2px 4px rgba(0,0,0,0.5)';}"
                       "document.getElementById('sigclip').textContent='Clip: '+d.clip;"
                       // Gecerli bir paket cozuldugunde (rxCount arttiginda) VU metre kartinda
-                      // belirgin bir yesil "yanip sonme" (flash) efekti + "PAKET Ã‡Ã–ZÃœLDÃœ" rozeti
+                      // belirgin bir yesil "yanip sonme" (flash) efekti + "PAKET COZULDU" rozeti
                       // gosterilir - boylece kullanici sadece bar oynamasini degil, GERCEK bir
                       // paketin cozuldugunu de anlik olarak fark eder.
                       "if(lastSigRx>=0 && d.rx>lastSigRx){"
@@ -432,6 +540,14 @@ void setupWeb() {
                       "fl.style.display='inline-block';"
                       "clearTimeout(window._sigFlashT);"
                       "window._sigFlashT=setTimeout(function(){fl.style.display='none';},1200);"
+                      // Paket listesi normalde 5sn'de bir (setInterval(p,5000)) yenilenir - bu
+                      // "PAKET COZULDU" flasi ANINDA (400ms'de bir pollanir) gorunurken, ayni
+                      // paketin listedeki "Digipeat Edildi"/"Gate Edildi" rozeti 5sn'ye kadar
+                      // GECIKMIS gorunup "digipeat flastan SONRA oluyor" yanilgisina yol aciyordu
+                      // - oysa digipeat backend'de ZATEN decode anında senkron yapiliyor (bkz.
+                      // process_ax25_frame/tryDigipeat). Flas tetiklendigi anda listeyi de
+                      // zorla hemen yeniliyoruz, 5sn'lik normal donguyu beklemesin.
+                      "p();"
                       "}"
                       "lastSigRx=d.rx;"
                       "var pl=d.pctLong||0;"
@@ -473,7 +589,94 @@ void setupWeb() {
                       "ctx.fillRect(i*cw,0,cw+1,cv.height);"
                       "}"
                       "}).catch(()=>{})}"
-                      "u();p();sig();waterfall();setInterval(u,5000);setInterval(p,5000);setInterval(sig,400);setInterval(waterfall,1000);</script>"
+                      // Pusula: OLED'deki daire+ok cizimiyle ayni gorsel mantik (bkz. Lora_display_ui.cpp
+                      // loraDrawOledPageCompass) - 0 derece (Kuzey) yukari, saat yonunde aciliyor.
+                      "function compassDirTxt(b){"
+                      "var dirs=['K','KD','D','GD','G','GB','B','KB'];"
+                      "return dirs[Math.round(b/45)%8];"
+                      "}"
+                      "function compass(){fetch('/api/compass').then(r=>r.json()).then(d=>{"
+                      "var empty=document.getElementById('cpempty'),body=document.getElementById('cpbody'),sym=document.getElementById('cpsym'),icon=document.getElementById('cpicon'),ovl=document.getElementById('cpovl');"
+                      "if(!d.found){empty.style.display='block';body.style.display='none';sym.style.display='none';icon.style.display='none';ovl.style.display='none';return;}"
+                      "empty.style.display='none';body.style.display='block';"
+                      // Ikon gorseli: primer tablo ('/') icin sprite.png, alternatif tablo ('\')
+                      // icin sprite_alt.png kullanilir (d.icon_alt ile secilir) - ikisi de AYNI
+                      // 16x6 hucre/32x32 duzeninde. sprite_alt.png henuz yuklenmemisse ilk pollda
+                      // async Image().onerror ile dataset.failed='1' isaretlenir VE her sonraki
+                      // pollda (3sn'de bir) bu bayrak tekrar kontrol edilip metin rozetine
+                      // (sym_t/sym_c) geri dusulur - ONEMLI: icon.style.display'i KOSULSUZ
+                      // 'inline-block' yapan eski kod, onerror'un bir onceki pollda ayarladigi
+                      // fallback'i her yeni pollda GERI ALIYORDU (bozuk/bos bir kutu kaliyordu),
+                      // bu yuzden fallback artik dataset.failed uzerinden HER pollda yeniden uygulanir.
+                      "if(d.icon_r>=0&&d.icon_c>=0){"
+                      "var spriteUrl=d.icon_alt?'/icons/sprite_alt.png':'/icons/sprite.png';"
+                      "if(icon.dataset.src!==spriteUrl){"
+                      "icon.dataset.src=spriteUrl;icon.dataset.failed='';"
+                      "icon.style.backgroundImage=\"url('\"+spriteUrl+\"')\";"
+                      "var probe=new Image();probe.onerror=function(){if(icon.dataset.src===spriteUrl){icon.dataset.failed='1';}};probe.src=spriteUrl;"
+                      "}"
+                      "if(icon.dataset.failed==='1'){"
+                      "icon.style.display='none';ovl.style.display='none';if(d.sym_t&&d.sym_c){sym.style.display='inline-block';sym.textContent=d.sym_t+d.sym_c;}else{sym.style.display='none';}"
+                      "}else{"
+                      "icon.style.backgroundPosition=(-d.icon_c*32)+'px '+(-d.icon_r*32)+'px';icon.style.display='inline-block';sym.style.display='none';"
+                      "if(d.ovl){ovl.textContent=d.ovl;ovl.style.display='flex';}else{ovl.style.display='none';}"
+                      "}"
+                      "}"
+                      "else{icon.style.display='none';ovl.style.display='none';if(d.sym_t&&d.sym_c){sym.style.display='inline-block';sym.textContent=d.sym_t+d.sym_c;}else{sym.style.display='none';}}"
+                      "document.getElementById('cpcall').textContent=d.call;"
+                      "document.getElementById('cpdist').textContent=(d.dist<10?d.dist.toFixed(1):Math.round(d.dist))+' km - '+compassDirTxt(d.brng)+' ('+Math.round(d.brng)+'\\u00b0)';"
+                      "document.getElementById('cpcmt').textContent=d.cmt||'';"
+                      "document.getElementById('cptime').textContent='Paket zamani: '+d.t;"
+                      "var cv=document.getElementById('cpcanvas'),ctx=cv.getContext('2d');"
+                      "var cx=80,cy=78,r=60;"
+                      "ctx.clearRect(0,0,cv.width,cv.height);"
+                      // Dial arka plani: merkezden kenara acik mavi gradyan + disk cercevesi
+                      "var bgGrad=ctx.createRadialGradient(cx,cy,4,cx,cy,r);"
+                      "bgGrad.addColorStop(0,'#ffffff');bgGrad.addColorStop(1,'#dbeafe');"
+                      "ctx.fillStyle=bgGrad;ctx.beginPath();ctx.arc(cx,cy,r,0,2*Math.PI);ctx.fill();"
+                      "ctx.lineWidth=3;ctx.strokeStyle='#0ea5e9';ctx.stroke();"
+                      "ctx.lineWidth=1;ctx.strokeStyle='#bae6fd';"
+                      "ctx.beginPath();ctx.arc(cx,cy,r-9,0,2*Math.PI);ctx.stroke();"
+                      // Derece cizgileri: 10 derecede bir ince, 30 derecede bir kalin, ana yonler (K/D/G/B) renkli
+                      "for(var a=0;a<360;a+=10){"
+                      "var major=(a%30===0),cardinal=(a%90===0);"
+                      "var len=major?11:5,wid=major?2:1;"
+                      "ctx.strokeStyle=cardinal?(a===0?'#dc2626':'#0f172a'):(major?'#64748b':'#93c5fd');"
+                      "ctx.lineWidth=wid;"
+                      "var t=a*Math.PI/180,sx=Math.sin(t),sy=-Math.cos(t);"
+                      "ctx.beginPath();ctx.moveTo(cx+r*sx,cy+r*sy);ctx.lineTo(cx+(r-len)*sx,cy+(r-len)*sy);ctx.stroke();"
+                      "}"
+                      // Ana/ara yon etiketleri
+                      "ctx.textAlign='center';ctx.textBaseline='middle';"
+                      "var lbl=[[0,'K','#dc2626',13],[45,'KD','#64748b',10],[90,'D','#0f172a',13],[135,'GD','#64748b',10],[180,'G','#0f172a',13],[225,'GB','#64748b',10],[270,'B','#0f172a',13],[315,'KB','#64748b',10]];"
+                      "for(var li=0;li<lbl.length;li++){"
+                      "var a2=lbl[li][0],t2=a2*Math.PI/180,sx2=Math.sin(t2),sy2=-Math.cos(t2);"
+                      "var lr=r-22;"
+                      "ctx.fillStyle=lbl[li][2];ctx.font='bold '+lbl[li][3]+'px Inter,sans-serif';"
+                      "ctx.fillText(lbl[li][1],cx+lr*sx2,cy+lr*sy2);"
+                      "}"
+                      // Yon oku: on taraf (hedefe) kirmizi-turuncu gradyan, arka kuyruk gri - golgeli
+                      "var rad=d.brng*Math.PI/180;"
+                      "var tipR=r-16,tailR=16;"
+                      "var ex=cx+tipR*Math.sin(rad),ey=cy-tipR*Math.cos(rad);"
+                      "var txr=cx-tailR*Math.sin(rad),tyr=cy+tailR*Math.cos(rad);"
+                      "var perpX=Math.cos(rad)*6,perpY=Math.sin(rad)*6;"
+                      "ctx.save();"
+                      "ctx.shadowColor='rgba(15,23,42,.35)';ctx.shadowBlur=5;ctx.shadowOffsetY=1;"
+                      "var needleGrad=ctx.createLinearGradient(cx,cy,ex,ey);"
+                      "needleGrad.addColorStop(0,'#f97316');needleGrad.addColorStop(1,'#dc2626');"
+                      "ctx.fillStyle=needleGrad;"
+                      "ctx.beginPath();ctx.moveTo(ex,ey);ctx.lineTo(cx+perpX,cy+perpY);ctx.lineTo(cx-perpX,cy-perpY);ctx.closePath();ctx.fill();"
+                      "ctx.fillStyle='#94a3b8';"
+                      "ctx.beginPath();ctx.moveTo(txr,tyr);ctx.lineTo(cx+perpX*0.6,cy+perpY*0.6);ctx.lineTo(cx-perpX*0.6,cy-perpY*0.6);ctx.closePath();ctx.fill();"
+                      "ctx.restore();"
+                      // Merkez gobek: beyaz vurgulu metalik gradyan
+                      "var hubGrad=ctx.createRadialGradient(cx-2,cy-2,1,cx,cy,7);"
+                      "hubGrad.addColorStop(0,'#ffffff');hubGrad.addColorStop(1,'#1e293b');"
+                      "ctx.fillStyle=hubGrad;ctx.beginPath();ctx.arc(cx,cy,6,0,2*Math.PI);ctx.fill();"
+                      "ctx.lineWidth=1.5;ctx.strokeStyle='#0f172a';ctx.stroke();"
+                      "}).catch(()=>{})}"
+                      "u();p();sig();waterfall();compass();setInterval(u,5000);setInterval(p,5000);setInterval(sig,400);setInterval(waterfall,1000);setInterval(compass,5000);</script>"
                       "</body></html>";
         server.send(200, "text/html", html);
     });
@@ -581,10 +784,14 @@ void setupWeb() {
     server.on("/api/stats", HTTP_GET, []() {
         if (!checkWebAuth()) return;
         bool wok = (WiFi.status() == WL_CONNECTED);
+        uint32_t upMinutes = millis() / 60000;
+        if (upMinutes < 1) upMinutes = 1;
+        float rxRatePerMin = (float)rxCount / (float)upMinutes;
         String j = "{\"rx\":" + String(rxCount) +
                    ",\"tx\":" + String(txCount) +
                    ",\"dg\":" + String(digipeatCount) +
                    ",\"up\":\"" + getUptimeString() + "\"" +
+                   ",\"rxrate\":" + String(rxRatePerMin, 2) +
                    ",\"wok\":" + (wok?"true":"false") +
                    ",\"rssi\":" + String(wok?WiFi.RSSI():0) +
                    ",\"ssid\":\"" + (wok?WiFi.SSID():String("")) + "\"" +
@@ -597,6 +804,7 @@ void setupWeb() {
                    ",\"frm\":" + String(frameAbortCount) +
                    ",\"clip\":" + String(audioClipCount) +
                    ",\"miss\":" + String(missedSampleCount) +
+                   ",\"adcof\":" + String(adcRingOverflowCount) +
                    ",\"maxb\":" + String(maxMissedBurst) +
                    ",\"bl\":" + String(blacklistBlockedCount) +
                    ",\"test\":" + (test_mode_en?"true":"false") +
@@ -617,7 +825,24 @@ void setupWeb() {
         uint8_t lvlLong = signalPeakLevelLong;
         int pctLong = (int)((lvlLong * 100L) / 128);
         if (pctLong > 100) pctLong = 100;
+        // En son cozulen paketin ham (alindigi haliyle) TNC2 metni - "PAKET COZULDU!"
+        // flasinin hemen altinda gosterilmek icin (bkz. sigrxflash JS'i asagida).
+        String lastPkt;
+        if (rx_history_count > 0) {
+            uint8_t lastIdx = (rx_history_index + HISTORY_SIZE - 1) % HISTORY_SIZE;
+            lastPkt = String(rx_history[lastIdx].data);
+            lastPkt.replace("\\", "\\\\");
+            lastPkt.replace("\"", "\\\"");
+            // Kontrol karakterlerini (0x00-0x1F) temizle - aksi halde JSON.parse tarayicida
+            // sessizce patlar ve TUM /api/siglevel alanlari (sinyal barindan flasa kadar)
+            // guncellenmeyi birakir (bkz. /api/packets'teki ayni temizlik, orada da ayni sebep).
+            for (uint16_t ci = 0; ci < lastPkt.length(); ci++) {
+                uint8_t cch = (uint8_t)lastPkt[ci];
+                if (cch < 0x20 && cch != 0) lastPkt.setCharAt(ci, '.');
+            }
+        }
         String j = "{\"lvl\":" + String(lvl) + ",\"pct\":" + String(pct) +
+                   ",\"lp\":\"" + lastPkt + "\"" +
                    ",\"pctLong\":" + String(pctLong) +
                    ",\"clip\":" + String(audioClipCount) +
                    ",\"rx\":" + String(rxCount) + 
@@ -627,6 +852,87 @@ void setupWeb() {
                    ",\"ase\":" + String(ai_adaptive_sync_errs) +
                    ",\"ais\":" + String(ai_saved_count) +
                    ",\"mse\":" + String(max_sync_errs) + "}"; // AI DSP verileri
+        server.send(200, "application/json", j);
+    });
+
+    // ---- PUSULA: en son konum iceren paketin bize gore mesafe/yonu -----
+    // OLED'deki loraDrawOledPageCompass() ile AYNI hesap (Haversine + ilk-yon
+    // bearing formulu, bkz. gps_aprs_math.cpp aprsDistanceKm()/aprsBearingDeg()),
+    // ama kaynak olarak rx_history'deki (hasPos=true) alanlar dogrudan kullaniliyor -
+    // LoRa tarafindaki gibi ham paketi yeniden parse etmeye gerek yok.
+    server.on("/api/compass", HTTP_GET, []() {
+        if (!checkWebAuth()) return;
+        float ownLat = 0, ownLon = 0;
+        bool haveOwn = getOwnPositionDeg(ownLat, ownLon);
+
+        int foundIdx = -1;
+        if (haveOwn) {
+            for (uint8_t i = 0; i < rx_history_count; i++) {
+                uint8_t idx = (rx_history_index + HISTORY_SIZE - 1 - i) % HISTORY_SIZE;
+                if (rx_history[idx].hasPos) { foundIdx = idx; break; }
+            }
+        }
+
+        String j;
+        if (foundIdx < 0) {
+            j = "{\"found\":false}";
+        } else {
+            HistoryPacket &p = rx_history[foundIdx];
+            float dist = aprsDistanceKm(ownLat, ownLon, p.lat, p.lon);
+            float brng = aprsBearingDeg(ownLat, ownLon, p.lat, p.lon);
+
+            String call = String(p.callsign);
+            String cmt = String(p.comment);
+            auto jsonEscape = [](String &s) {
+                s.replace("\\", "\\\\");
+                s.replace("\"", "\\\"");
+                for (uint16_t ci = 0; ci < s.length(); ci++) {
+                    uint8_t cch = (uint8_t)s[ci];
+                    if (cch < 0x20 && cch != 0) s.setCharAt(ci, '.');
+                }
+            };
+            jsonEscape(call);
+            jsonEscape(cmt);
+            String symT = String(p.symTable);
+            String symC = String(p.symCode);
+            jsonEscape(symT);
+            jsonEscape(symC);
+
+            // Ikon gorseli: HEM primer ('/', data/icons/sprite.png) HEM alternatif ('\',
+            // data/icons/sprite_alt.png) tablo icin AYNI 16x6 hucreli (hucre basina 32x32)
+            // yerlesim/formul kullanilir - idx = kod_karakteri - '!' (0x21), satir = idx/16,
+            // sutun = idx%16. Istemci tarafi icon_tbl'e gore hangi sprite dosyasini
+            // kullanacagina karar verir; sprite_alt.png henuz yuklenmemisse tarayici 404 alir
+            // ve onerror ile otomatik olarak sym_t/sym_c metin rozetine geri duser.
+            // APRS overlay kurali: symTable '/' = birincil, '\' = ikincil (alternate) tablo.
+            // BASKA herhangi bir yazdirilabilir karakterse (orn. "W#" paketindeki 'W') bu bir
+            // OVERLAY karakteridir - ikon HER ZAMAN ikincil tablodan (sprite_alt.png) gosterilir,
+            // overlay karakteri de "ovl" alaniyla istemciye iletilip ikonun uzerine kucuk bir
+            // rozet olarak cizdirilir (bkz. asagidaki JS: compass() - Lora_display_ui.cpp'deki
+            // loraDrawAprsSymbolIcon() overlay mantigiyla AYNI, sadece OLED yerine web/canvas).
+            bool validCode = ((uint8_t)p.symCode >= 0x21 && (uint8_t)p.symCode <= 0x7E);
+            bool isOverlay = (p.symTable >= 0x21 && p.symTable <= 0x7E && p.symTable != '/' && p.symTable != '\\');
+            int iconRow = -1, iconCol = -1;
+            if (validCode) {
+                uint8_t idx = (uint8_t)p.symCode - 0x21;
+                iconRow = idx / 16;
+                iconCol = idx % 16;
+            }
+            String ovl = (isOverlay && validCode) ? String(p.symTable) : String("");
+            jsonEscape(ovl);
+
+            j = "{\"found\":true,\"call\":\"" + call + "\"" +
+                ",\"cmt\":\"" + cmt + "\"" +
+                ",\"sym_t\":\"" + symT + "\"" +
+                ",\"sym_c\":\"" + symC + "\"" +
+                ",\"ovl\":\"" + ovl + "\"" +
+                ",\"icon_r\":" + String(iconRow) +
+                ",\"icon_c\":" + String(iconCol) +
+                ",\"icon_alt\":" + String((p.symTable == '\\' || isOverlay) ? "true" : "false") +
+                ",\"dist\":" + String(dist, 1) +
+                ",\"brng\":" + String(brng, 0) +
+                ",\"t\":\"" + String(p.timeStr) + "\"}";
+        }
         server.send(200, "application/json", j);
     });
 
@@ -655,6 +961,16 @@ void setupWeb() {
         }
         String j = "{\"test\":" + String(test_mode_en?"true":"false") + "}";
         server.send(200, "application/json", j);
+    });
+
+    // ---- PAKET ALMA PEAK AYAR: paylasilan OLED'de 60sn boyunca canli sinyal cubugunu
+    // zorla goster (bkz. globals.cpp afskPeakAdjustRequested / Lora_main.cpp loraLoop /
+    // Lora_display_ui.cpp triggerPeakAdjustOverlay - cekirdekler arasi I2C erisimi SADECE
+    // loraTask icinde yapilabildigi icin burada sadece bayrak set edilir, cizim orada olur) ----
+    server.on("/api/peakadjust", HTTP_GET, []() {
+        if (!checkWebAuth()) return;
+        afskPeakAdjustRequested.store(true, std::memory_order_release);
+        server.send(200, "application/json", "{\"ok\":true}");
     });
 
     // ---- EN UZUN TEK DONMA KAYDINI SIFIRLA (kalici EEPROM rekoru) ----
@@ -733,6 +1049,7 @@ void setupWeb() {
         if (bulletin_auto_interval < 0) bulletin_auto_interval = 0;
         lastBulletinAutoTime = millis(); // ayar degisince sayaci su andan itibaren baslat (periyot dolunca siradaki bulten gidecek)
 
+        eepromLock(); // tum slotlar + commit TEK atomik islem (bkz. eeprom_mutex.h)
         for (uint8_t i = 0; i < BLN_PRESET_COUNT; i++) {
             uint16_t slotAddr = EEPROM_ADDR_BLN_BASE + i * EEPROM_BLN_SLOT_SIZE;
             eepromWriteStringSafe(slotAddr, bulletin_slot[i].c_str(), EEPROM_LEN_BLN_NUM);
@@ -743,7 +1060,8 @@ void setupWeb() {
         eepromWriteStringSafe(EEPROM_ADDR_BLN_AUTO_EN, buf, EEPROM_LEN_BLN_AUTO_EN);
         snprintf(buf, sizeof(buf), "%d", bulletin_auto_interval);
         eepromWriteStringSafe(EEPROM_ADDR_BLN_AUTO_INT, buf, EEPROM_LEN_BLN_AUTO_INT);
-        EEPROM.commit();
+        eepromCommitSafe();
+        eepromUnlock();
         Serial.println("[WEB] Bulten on-ayarlari EEPROM'a kaydedildi.");
 
         server.send(200, "text/html",
@@ -789,7 +1107,13 @@ void setupWeb() {
             j += (rx_history[idx].digipeated ? "true" : "false");
             j += ",\"ai\":";
             j += (rx_history[idx].ai_saved ? "true" : "false");
-            j += "}";
+            j += ",\"bf\":";
+            j += (rx_history[idx].bit_fixed ? "true" : "false");
+            // "ng": gate edilmediyse KISA teshis nedeni (orn. "IS Kuyrugu Doluydu") - sabit,
+            // kendi kodumuzun yazdigi literal metinler oldugu icin JSON-escape gerekmiyor.
+            j += ",\"ng\":\"";
+            j += rx_history[idx].noGateReason;
+            j += "\"}";
         }
         j += "]";
         server.send(200, "application/json", j);
@@ -1015,6 +1339,15 @@ void setupWeb() {
                       "<input type='checkbox' name='afsk_en' value='1'" + String(afsk_enabled ? " checked" : "") + " style='width:auto;margin:0'> AFSK i-Gate/Digipeater Aktif</label>"
                       "<label style='display:flex;align-items:center;gap:8px;color:#334155;font-size:15px;font-weight:500;margin-bottom:12px'>"
                       "<input type='checkbox' name='lora_en' value='1'" + String(EEPROM.read(EEPROM_ADDR_LORA_ENABLED) != 0 ? " checked" : "") + " style='width:auto;margin:0'> LoRa i-Gate/Digipeater Aktif</label>"
+                      "<label style='display:flex;align-items:center;gap:8px;color:#334155;font-size:15px;font-weight:500;margin-bottom:12px'>"
+                      "<input type='checkbox' name='weather_en' value='1'" + String(weather_cmd_enabled ? " checked" : "") + " style='width:auto;margin:0'> APRS Mesaji ile Hava Durumu Komutu Aktif</label>"
+                      "<p style='color:#64748b;font-size:13px;margin-top:-8px;margin-bottom:12px'>Acikken, telsizden (RF) size adresli bir APRS mesaji \"IL ILCE HAVA\" (orn. \"ANKARA CANKAYA HAVA\") formatinda gelirse, cihaz internetten hava durumunu cekip gonderen cagri isaretine APRS mesaji ile otomatik cevap verir.</p>"
+                      "<label style='display:flex;align-items:center;gap:8px;color:#334155;font-size:15px;font-weight:500;margin-bottom:12px'>"
+                      "<input type='checkbox' name='oled_en' value='1'" + String(oled_power_en ? " checked" : "") + " style='width:auto;margin:0'> OLED Ekran Gucu Acik (GPIO15/SI2302)</label>"
+                      "<p style='color:#64748b;font-size:13px;margin-top:-8px;margin-bottom:12px'>Kapatilirsa OLED'in gucu SI2302 MOSFET uzerinden tamamen kesilir (pil tasarrufu). Sistem her acildiginda bu kayitli tercihe gore baslar.</p>"
+                      "<label style='display:flex;align-items:center;gap:8px;color:#334155;font-size:15px;font-weight:500;margin-bottom:12px'>"
+                      "<input type='checkbox' name='nextion_en' value='1'" + String(nextion_power_en ? " checked" : "") + " style='width:auto;margin:0'> Nextion Ekran Gucu Acik (GPIO17/SI2302)</label>"
+                      "<p style='color:#64748b;font-size:13px;margin-top:-8px;margin-bottom:12px'>Kapatilirsa Nextion'un gucu SI2302 MOSFET uzerinden tamamen kesilir. Kullanilan ekran tipinden (Ayarlar->Ekran) BAGIMSIZ bir guc anahtaridir - OLED secili iken Nextion'u da kapatip pil tasarrufu saglayabilirsiniz.</p>"
                       "<button type='submit' class='btn blue'>&#128190; Kaydet &amp; Yeniden Basla</button>"
                       "</fieldset></form>"
                       "<fieldset><legend>&#128230; Ayar Yedekleme</legend>"
@@ -1033,6 +1366,38 @@ void setupWeb() {
                       "<button class='btn blue' id='rb' onclick='doRestore()' disabled>&#9658; Geri Yukle</button>"
                       "<div id='rres'></div>"
                       "</div>"
+                      "</fieldset>"
+                      // Pusula kartindaki APRS sembol ikonlari icin tek sprite dosyasi (LittleFS,
+                      // bkz. /api/compass) - ikon testi yaparken her seferinde USB ile yeniden
+                      // yukleme yapmak yerine web'den direkt degistirilebilsin diye eklendi.
+                      "<fieldset style='margin-top:14px'><legend>&#128444; Pusula Ikon Sprite'i</legend>"
+                      "<p style='color:#64748b;font-size:13px;margin-bottom:12px'>Pusula kartindaki APRS sembol ikonlarinin kaynagi (16x6 hucreli tek PNG, hucre basina 32x32). Yeni bir sprite.png yukleyip cihazi USB'ye baglamadan guncelleyebilirsiniz - cihaz yeniden baslatmaya gerek yoktur.</p>"
+                      "<div class='uz' id='spz' onclick='document.getElementById(\"spfi\").click()'>"
+                      "<svg width='40' height='40' fill='none' stroke='#64748b' stroke-width='2' viewBox='0 0 24 24'>"
+                      "<path d='M21 15v4a2 2 0 01-2 2H5a2 2 0 01-2-2v-4'/>"
+                      "<polyline points='17 8 12 3 7 8'/><line x1='12' y1='3' x2='12' y2='15'/></svg>"
+                      "<p>sprite.png dosyasini secin veya surukleyin</p>"
+                      "<div class='fn' id='spfn'>Dosya secilmedi</div></div>"
+                      "<input type='file' id='spfi' accept='.png' style='display:none'>"
+                      "<div class='pw' id='sppw'><div id='sppb'></div></div>"
+                      "<button class='btn blue' id='spb' onclick='doSpriteUpload()' disabled>&#9658; Sprite'i Yukle</button>"
+                      "<div id='spres'></div>"
+                      "</fieldset>"
+                      // Alternatif tablo ('\') icin AYRI sprite - birincil tabloyla (yukarida)
+                      // AYNI 16x6/32x32 duzeninde ama farkli ikon setini tasir (bkz. /api/compass
+                      // icon_alt alani, Afsk_web_dashboard.cpp handleApiCompass notu).
+                      "<fieldset style='margin-top:14px'><legend>&#128444; Pusula Ikon Sprite'i (Alternatif Tablo \\)</legend>"
+                      "<p style='color:#64748b;font-size:13px;margin-bottom:12px'>APRS sembol tablosu '\\' (alternatif tablo) icin ikon kaynagi - yukaridakiyle AYNI 16x6 hucreli/32x32 duzen, sadece farkli semboller. Yuklenmezse alternatif tablo sembolleri otomatik olarak metin rozetine (orn. '\\P') geri duser.</p>"
+                      "<div class='uz' id='saz' onclick='document.getElementById(\"safi\").click()'>"
+                      "<svg width='40' height='40' fill='none' stroke='#64748b' stroke-width='2' viewBox='0 0 24 24'>"
+                      "<path d='M21 15v4a2 2 0 01-2 2H5a2 2 0 01-2-2v-4'/>"
+                      "<polyline points='17 8 12 3 7 8'/><line x1='12' y1='3' x2='12' y2='15'/></svg>"
+                      "<p>sprite_alt.png dosyasini secin veya surukleyin</p>"
+                      "<div class='fn' id='safn'>Dosya secilmedi</div></div>"
+                      "<input type='file' id='safi' accept='.png' style='display:none'>"
+                      "<div class='pw' id='sapw'><div id='sapb'></div></div>"
+                      "<button class='btn blue' id='sab' onclick='doSpriteAltUpload()' disabled>&#9658; Sprite'i Yukle</button>"
+                      "<div id='sares'></div>"
                       "</fieldset>"
                       "<fieldset style='margin-top:14px'><legend>Tehlikeli Islemler</legend>"
                       "<a href='/reset_eeprom' onclick='return confirm(\"EEPROM bilgileri silinsin mi? Bu islem geri alinamaz, tum ayarlar fabrika durumuna donecek!\")'>"
@@ -1069,9 +1434,126 @@ void setupWeb() {
                       "};"
                       "reader.readAsText(f);"
                       "}"
+                      "var spfi=document.getElementById('spfi');"
+                      "spfi.onchange=function(){"
+                      "document.getElementById('spfn').textContent=this.files[0]?this.files[0].name:'Dosya secilmedi';"
+                      "document.getElementById('spb').disabled=!this.files[0];"
+                      "document.getElementById('spz').style.borderColor=this.files[0]?'#2563eb':'#94a3b8';"
+                      "};"
+                      "function doSpriteUpload(){"
+                      "var f=spfi.files[0];if(!f)return;"
+                      "var fd=new FormData();fd.append('sprite',f);"
+                      "document.getElementById('spb').disabled=true;"
+                      "document.getElementById('sppw').style.display='block';"
+                      "document.getElementById('sppb').style.width='0%';"
+                      "var xhr=new XMLHttpRequest();"
+                      "xhr.open('POST','/api/icon_upload');"
+                      "xhr.upload.onprogress=function(e){if(e.lengthComputable){var p=Math.round(e.loaded/e.total*100);document.getElementById('sppb').style.width=p+'%';}};"
+                      "xhr.onload=function(){"
+                      "document.getElementById('spb').disabled=false;"
+                      "document.getElementById('spres').innerHTML=xhr.responseText;"
+                      "};"
+                      "xhr.onerror=function(){document.getElementById('spb').disabled=false;document.getElementById('spres').innerHTML=\"<p style='color:#dc2626'>Baglanti hatasi.</p>\";};"
+                      "xhr.send(fd);"
+                      "}"
+                      "var safi=document.getElementById('safi');"
+                      "safi.onchange=function(){"
+                      "document.getElementById('safn').textContent=this.files[0]?this.files[0].name:'Dosya secilmedi';"
+                      "document.getElementById('sab').disabled=!this.files[0];"
+                      "document.getElementById('saz').style.borderColor=this.files[0]?'#2563eb':'#94a3b8';"
+                      "};"
+                      "function doSpriteAltUpload(){"
+                      "var f=safi.files[0];if(!f)return;"
+                      "var fd=new FormData();fd.append('sprite',f);"
+                      "document.getElementById('sab').disabled=true;"
+                      "document.getElementById('sapw').style.display='block';"
+                      "document.getElementById('sapb').style.width='0%';"
+                      "var xhr=new XMLHttpRequest();"
+                      "xhr.open('POST','/api/icon_alt_upload');"
+                      "xhr.upload.onprogress=function(e){if(e.lengthComputable){var p=Math.round(e.loaded/e.total*100);document.getElementById('sapb').style.width=p+'%';}};"
+                      "xhr.onload=function(){"
+                      "document.getElementById('sab').disabled=false;"
+                      "document.getElementById('sares').innerHTML=xhr.responseText;"
+                      "};"
+                      "xhr.onerror=function(){document.getElementById('sab').disabled=false;document.getElementById('sares').innerHTML=\"<p style='color:#dc2626'>Baglanti hatasi.</p>\";};"
+                      "xhr.send(fd);"
+                      "}"
                       "</script>"
                       "</body></html>";
         server.send(200, "text/html", html);
+    });
+
+    // ---- IKON SPRITE YUKLEME (LittleFS /icons/sprite.png - USB'ye gerek kalmadan guncelleme) ----
+    server.on("/api/icon_upload", HTTP_POST, []() {
+        bool ok = !iconUploadError;
+        server.send(200, "text/html", ok
+            ? "<p style='color:#059669;font-weight:600'>&#10003; Sprite guncellendi! Pusula karti bir sonraki yenilemede yeni ikonlari kullanacak.</p>"
+            : "<p style='color:#dc2626;font-weight:600'>&#10007; Yukleme basarisiz - dosya yazilamadi.</p>");
+    }, []() {
+        HTTPUpload& upload = server.upload();
+        static File iconUploadFile;
+        if (upload.status == UPLOAD_FILE_START) {
+            if (!checkWebAuthSilent()) { iconUploadError = true; return; }
+            iconUploadError = false;
+            LittleFS.mkdir("/icons");
+            // Dogrudan hedef dosyaya yazilir - LittleFS'in tek dosyalik butce (128KB bolum,
+            // sprite ~28KB) sayesinde gecici dosya + rename adimina gerek yok, eski dosyanin
+            // uzerine yazilir (aciksa once kapatilip yeniden acilir).
+            iconUploadFile = LittleFS.open("/icons/sprite.png", "w");
+            if (!iconUploadFile) {
+                Serial.println("[IconUpload] /icons/sprite.png acilamadi.");
+                iconUploadError = true;
+            }
+        } else if (upload.status == UPLOAD_FILE_WRITE) {
+            if (iconUploadFile) {
+                if (iconUploadFile.write(upload.buf, upload.currentSize) != upload.currentSize) {
+                    iconUploadError = true;
+                }
+            }
+        } else if (upload.status == UPLOAD_FILE_END) {
+            if (iconUploadFile) {
+                iconUploadFile.close();
+                Serial.printf("[IconUpload] Tamamlandi: %u bayt\n", upload.totalSize);
+            }
+        }
+    });
+
+    // ---- ALTERNATIF TABLO ('\') IKON SPRITE YUKLEME (LittleFS /icons/sprite_alt.png) ----
+    // Birincil tablo sprite'iyla (yukarida) AYNI format/boyut (16x6 hucre, hucre basina 32x32,
+    // idx = sembol_kodu - '!' = satir*16+sutun) - SADECE farkli bir APRS sembol tablosunun
+    // (aprs_table karakteri '\' oldugunda) gorsellerini icerir. /api/compass bu dosyanin
+    // var olup olmadigina gore degil, SADECE p.symTable degerine gore hangi sprite'in
+    // kullanilacagini (icon_tbl alani) bildirir - dosya yoksa tarayici 404 alir ve
+    // istemci tarafi zaten metin rozetine (sym_t/sym_c) geri duser (ayni eski davranis).
+    server.on("/api/icon_alt_upload", HTTP_POST, []() {
+        bool ok = !iconAltUploadError;
+        server.send(200, "text/html", ok
+            ? "<p style='color:#059669;font-weight:600'>&#10003; Alternatif tablo sprite'i guncellendi! Pusula karti bir sonraki yenilemede yeni ikonlari kullanacak.</p>"
+            : "<p style='color:#dc2626;font-weight:600'>&#10007; Yukleme basarisiz - dosya yazilamadi.</p>");
+    }, []() {
+        HTTPUpload& upload = server.upload();
+        static File iconAltUploadFile;
+        if (upload.status == UPLOAD_FILE_START) {
+            if (!checkWebAuthSilent()) { iconAltUploadError = true; return; }
+            iconAltUploadError = false;
+            LittleFS.mkdir("/icons");
+            iconAltUploadFile = LittleFS.open("/icons/sprite_alt.png", "w");
+            if (!iconAltUploadFile) {
+                Serial.println("[IconAltUpload] /icons/sprite_alt.png acilamadi.");
+                iconAltUploadError = true;
+            }
+        } else if (upload.status == UPLOAD_FILE_WRITE) {
+            if (iconAltUploadFile) {
+                if (iconAltUploadFile.write(upload.buf, upload.currentSize) != upload.currentSize) {
+                    iconAltUploadError = true;
+                }
+            }
+        } else if (upload.status == UPLOAD_FILE_END) {
+            if (iconAltUploadFile) {
+                iconAltUploadFile.close();
+                Serial.printf("[IconAltUpload] Tamamlandi: %u bayt\n", upload.totalSize);
+            }
+        }
     });
 
     // ---- SAVE HANDLER ----
@@ -1121,6 +1603,7 @@ void setupWeb() {
             if (blacklist_calls.length() > EEPROM_LEN_BLACKLIST - 1) blacklist_calls = blacklist_calls.substring(0, EEPROM_LEN_BLACKLIST - 1);
         }
         digipeat_en = (op_mode == 1 || op_mode == 2);
+        eepromLock(); // bu buyuk ayar bloğu + commit TEK atomik islem (bkz. eeprom_mutex.h)
         eepromWriteStringSafe(EEPROM_ADDR_WIFI1,    wifi_ssid.c_str(),     EEPROM_LEN_WIFI1);
         eepromWriteStringSafe(EEPROM_ADDR_PASS1,    wifi_pass.c_str(),     EEPROM_LEN_PASS1);
         eepromWriteStringSafe(EEPROM_ADDR_WIFI_GSM, wifi_gsm_ssid.c_str(), EEPROM_LEN_WIFI_GSM);
@@ -1178,14 +1661,27 @@ void setupWeb() {
         if (server.hasArg("rt") && server.arg("rt") == "system") {
             afsk_enabled = server.hasArg("afsk_en");
             bool loraEn  = server.hasArg("lora_en");
+            weather_cmd_enabled = server.hasArg("weather_en");
+            setOledPower(server.hasArg("oled_en")); // pinMode/digitalWrite'i hemen uygular (restart beklemeden)
+            setNextionPower(server.hasArg("nextion_en"));
             EEPROM.write(EEPROM_ADDR_AFSK_ENABLED, afsk_enabled ? 1 : 0);
             EEPROM.write(EEPROM_ADDR_LORA_ENABLED, loraEn ? 1 : 0);
+            EEPROM.write(EEPROM_ADDR_WEATHER_CMD_EN, weather_cmd_enabled ? 1 : 0);
+            EEPROM.write(EEPROM_ADDR_OLED_POWER_EN, oled_power_en ? 1 : 0);
+            EEPROM.write(EEPROM_ADDR_NEXTION_POWER_EN, nextion_power_en ? 1 : 0);
             Serial.print("[WEB] Alt sistemler: AFSK=");
             Serial.print(afsk_enabled ? "Aktif" : "Pasif");
             Serial.print(", LoRa=");
-            Serial.println(loraEn ? "Aktif" : "Pasif");
+            Serial.print(loraEn ? "Aktif" : "Pasif");
+            Serial.print(", HavaKomutu=");
+            Serial.print(weather_cmd_enabled ? "Aktif" : "Pasif");
+            Serial.print(", OLED=");
+            Serial.print(oled_power_en ? "Acik" : "Kapali");
+            Serial.print(", Nextion=");
+            Serial.println(nextion_power_en ? "Acik" : "Kapali");
         }
-        EEPROM.commit();
+        eepromCommitSafe();
+        eepromUnlock();
         Serial.println("[WEB] Settings saved to EEPROM.");
         String returnTab = server.hasArg("rt") ? server.arg("rt") : "network";
         server.send(200, "text/html",
@@ -1193,134 +1689,10 @@ void setupWeb() {
             "<div class='w'><div class='card msg'><div class='ic'>&#10003;</div>"
             "<h2>Kaydedildi!</h2><p>ESP32 yeniden baslatiliyor...</p></div></div>"
             "<script>setTimeout(()=>window.location='/config/" + returnTab + "',8000);</script></body></html>");
+        rebootDisplayRequested.store(true, std::memory_order_release);
         delay(1000);
         ESP.restart();
     });
-
-    // ---- OTA FIRMWARE UPDATE PAGE ----
-    server.on("/update", HTTP_GET, []() {
-        if (!checkWebAuth()) return;
-        String html = "<!DOCTYPE html><html lang='tr'><head><meta charset='UTF-8'>"
-                      "<meta name='viewport' content='width=device-width,initial-scale=1'>"
-                      "<title>Firmware Guncelle</title>" + commonCSS() + "</head><body>" + navBar("ota") +
-                      "<div class='w'><h1>&#128229; Firmware Guncelleme</h1><div class='card'>"
-                      "<p style='color:#64748b;font-size:15px;margin-bottom:16px'>"
-                      "Arduino IDE: <strong style='color:#2563eb'>Sketch &rarr; Export Compiled Binary</strong> ile "
-                      "<code style='color:#d97706'>.ino.bin</code> dosyasini olusturun, asagidan yukleyin.</p>"
-                      "<div class='uz' id='dz' onclick='document.getElementById(\"fi\").click()'>"
-                      "<svg width='40' height='40' fill='none' stroke='#64748b' stroke-width='2' viewBox='0 0 24 24'>"
-                      "<path d='M21 15v4a2 2 0 01-2 2H5a2 2 0 01-2-2v-4'/>"
-                      "<polyline points='17 8 12 3 7 8'/><line x1='12' y1='3' x2='12' y2='15'/></svg>"
-                      "<p>Tiklayin veya .bin dosyasini buraya surukleyin</p>"
-                      "<div class='fn' id='fn'>Dosya secilmedi</div></div>"
-                      "<input type='file' id='fi' accept='.bin' style='display:none'>"
-                      "<div class='pw' id='pw'><div id='pb'></div></div>"
-                      "<div id='pct' style='text-align:center;font-size:15px;color:#64748b;margin-top:6px;display:none'>0%</div>"
-                      "<button class='btn blue' id='ub' onclick='upload()' disabled>&#9658; Firmware Yukle</button>"
-                      "<div id='res'></div></div></div>"
-                      "<script>"
-                      "var fi=document.getElementById('fi');"
-                      "fi.onchange=function(){"
-                      "document.getElementById('fn').textContent=this.files[0]?this.files[0].name:'Dosya secilmedi';"
-                      "document.getElementById('ub').disabled=!this.files[0];"
-                      "document.getElementById('dz').style.borderColor=this.files[0]?'#2563eb':'#94a3b8';"
-                      "};"
-                      "function upload(){"
-                      "var f=fi.files[0];if(!f)return;"
-                      "var fd=new FormData();fd.append('firmware',f);"
-                      "var pw=document.getElementById('pw');"
-                      "var pb=document.getElementById('pb');"
-                      "var pc=document.getElementById('pct');"
-                      "pw.style.display='block';pc.style.display='block';"
-                      "document.getElementById('ub').disabled=true;"
-                      "var xhr=new XMLHttpRequest();"
-                      "xhr.open('POST','/update');"
-                      "xhr.upload.onprogress=function(e){"
-                      "if(e.lengthComputable){var p=Math.round(e.loaded/e.total*100);"
-                      "pb.style.width=p+'%';pc.textContent=p+'%';}}"
-                      ";"
-                      "xhr.onload=function(){"
-                      "document.getElementById('res').innerHTML=xhr.responseText;"
-                      // innerHTML ile eklenen <script> etiketleri tarayicida ASLA calismaz (guvenlik
-                      // kisitlamasi) - bu yuzden sunucu yanitindaki yonlendirme script'i hicbir zaman
-                      // tetiklenmiyordu. Yonlendirme burada, sayfanin KENDI script baglaminda yapiliyor.
-                      "if(xhr.responseText.indexOf('Guncelleme Basarili')!==-1){"
-                      // Sabit bir sure (orn. 5sn) beklemek guvenilir degil: ESP.restart() sonrasi
-                      // hem cihazin AP'si hem de tarayicinin o aga olan WiFi baglantisi birkac
-                      // saniyeligine tamamen kesilir; yeniden acilis (WiFi tarama + ekran gecikmesi
-                      // + modem kurulumu) toplamda 5 saniyeyi rahatlikla asabilir - o zaman sayfa
-                      // hazir olmayan cihaza gitmeye calisip sessizce basarisiz olur, kullanici
-                      // "yonlendirme olmadi" sanir. Bunun yerine cihaz GERCEKTEN cevap verene kadar
-                      // periyodik olarak yoklayip ilk basarili yanitta yonlendiriyoruz.
-                      "setTimeout(function(){"
-                      "var tries=0;"
-                      "var iv=setInterval(function(){"
-                      "tries++;"
-                      "fetch('/',{cache:'no-store'}).then(function(r){"
-                      "if(r.ok){clearInterval(iv);window.location='/';}"
-                      "}).catch(function(){});"
-                      "if(tries>60){clearInterval(iv);window.location='/';}" // ~2dk sonra pes edip yine de dene
-                      "},2000);"
-                      "},3000);" // ilk denemeden once cihazin restart'a baslamasi icin kisa bir pay
-                      "}"
-                      "};"
-                      "xhr.send(fd);}"
-                      "</script></body></html>";
-        server.send(200, "text/html", html);
-    });
-
-    // ---- OTA FIRMWARE UPLOAD HANDLER ----
-    server.on("/update", HTTP_POST,
-        []() {
-            if (!otaUploadAuthorized) {
-                server.requestAuthentication();
-                return;
-            }
-            bool ok = !Update.hasError();
-            // NOT: Buraya bir yonlendirme <script>'i EKLEMEYIN - bu yanit /update sayfasindaki
-            // xhr.onload icinde innerHTML ile eklenir, tarayicilar innerHTML uzerinden eklenen
-            // <script> etiketlerini calistirmaz. Yonlendirme mantigi bunun yerine /update
-            // sayfasinin KENDI xhr.onload kodunda (gercekten calisan baglamda) yapiliyor.
-            String res = ok
-                ? "<div class='card msg'><div class='ic'>&#10003;</div><h2 style='color:#059669'>Guncelleme Basarili!</h2>"
-                  "<p>Yeniden baslatiliyor...</p></div>"
-                : "<div class='card msg'><div class='ic' style='color:#dc2626'>&#10007;</div>"
-                  "<h2 style='color:#dc2626'>Hata!</h2><p>" + String(Update.errorString()) + "</p></div>";
-            server.sendHeader("Connection", "close");
-            server.send(200, "text/html",
-                "<!DOCTYPE html><html><head>" + commonCSS() + "</head><body>" + navBar("ota") +
-                "<div class='w'>" + res + "</div></body></html>");
-            if (ok) { delay(1500); ESP.restart(); }
-        },
-        []() {
-            HTTPUpload& upload = server.upload();
-            if (upload.status == UPLOAD_FILE_START) {
-                // Upload akisi ortasinda server.send()/401 gonderilemeyecegi icin burada
-                // sessizce kontrol edilir; yetkisizse Update.begin() hic cagrilmaz (flasha
-                // hicbir sey yazilmaz) - asil 401 yaniti tamamlanma handler'inda gonderilir.
-                otaUploadAuthorized = checkWebAuthSilent();
-                if (!otaUploadAuthorized) {
-                    Serial.println("[OTA] Yetkisiz yukleme denemesi engellendi.");
-                    return;
-                }
-                Serial.printf("[OTA] Basladi: %s\n", upload.filename.c_str());
-                timerStop(modem_timer);
-                if (!Update.begin(UPDATE_SIZE_UNKNOWN)) Update.printError(Serial);
-            } else if (upload.status == UPLOAD_FILE_WRITE) {
-                if (!otaUploadAuthorized) return;
-                if (Update.write(upload.buf, upload.currentSize) != upload.currentSize)
-                    Update.printError(Serial);
-            } else if (upload.status == UPLOAD_FILE_END) {
-                if (!otaUploadAuthorized) return;
-                if (Update.end(true))
-                    Serial.printf("[OTA] Tamamlandi! %u bytes\n", upload.totalSize);
-                else {
-                    Update.printError(Serial);
-                    timerStart(modem_timer);
-                }
-            }
-        }
-    );
 
     // ---- REBOOT ----
     server.on("/reboot", HTTP_GET, []() {
@@ -1332,6 +1704,7 @@ void setupWeb() {
             "<h2>Yeniden Baslatiliyor...</h2>"
             "<p>8 saniye sonra otomatik yonlendirileceksiniz.</p>"
             "</div></div></body></html>");
+        rebootDisplayRequested.store(true, std::memory_order_release);
         delay(500);
         ESP.restart();
     });
@@ -1346,9 +1719,16 @@ void setupWeb() {
             "<h2>EEPROM Temizlendi!</h2>"
             "<p>Tum ayarlar silindi. ESP32 yeniden baslatiliyor...</p>"
             "</div></div></body></html>");
-        for (uint16_t i = 0; i < EEPROM_SIZE; i++) EEPROM.write(i, 0xFF);
-        EEPROM.commit();
+        eepromLock();
+        // COMBINED_EEPROM_SIZE (2048) kullanilir, SADECE AFSK'nin kendi bolgesi olan
+        // EEPROM_SIZE (1200) degil - aksi halde LoRa'nin ayarlari (callsign/WiFi/radio
+        // parametreleri, LORA_EEPROM_BASE'den itibaren) "Tum ayarlar silindi" mesajina
+        // ragmen sessizce korunurdu (bkz. config.h COMBINED_EEPROM_SIZE notu).
+        for (uint16_t i = 0; i < COMBINED_EEPROM_SIZE; i++) EEPROM.write(i, 0xFF);
+        eepromCommitSafe();
+        eepromUnlock();
         Serial.println("[WEB] EEPROM temizlendi, yeniden baslatiliyor.");
+        rebootDisplayRequested.store(true, std::memory_order_release);
         delay(500);
         ESP.restart();
     });
@@ -1559,6 +1939,7 @@ void setupWeb() {
         if (bulletin_auto_interval < 0) bulletin_auto_interval = 0;
 
         // Tum ayarlari EEPROM'a yaz (save handler ile ayni sira)
+        eepromLock(); // tum ayarlar + commit TEK atomik islem (bkz. eeprom_mutex.h)
         eepromWriteStringSafe(EEPROM_ADDR_WIFI1,    wifi_ssid.c_str(),     EEPROM_LEN_WIFI1);
         eepromWriteStringSafe(EEPROM_ADDR_PASS1,    wifi_pass.c_str(),     EEPROM_LEN_PASS1);
         eepromWriteStringSafe(EEPROM_ADDR_WIFI_GSM, wifi_gsm_ssid.c_str(), EEPROM_LEN_WIFI_GSM);
@@ -1614,12 +1995,14 @@ void setupWeb() {
         snprintf(buf, sizeof(buf), "%d", bulletin_auto_interval);
         eepromWriteStringSafe(EEPROM_ADDR_BLN_AUTO_INT, buf, EEPROM_LEN_BLN_AUTO_INT);
 
-        EEPROM.commit();
+        eepromCommitSafe();
+        eepromUnlock();
         Serial.println("[WEB] Ayarlar yedekten geri yuklendi, yeniden baslatiliyor.");
         server.send(200, "text/html",
             "<div class='card msg'><div class='ic'>&#10003;</div>"
             "<h2 style='color:#059669'>Geri Yukleme Basarili!</h2>"
             "<p>Ayarlar yuklendi, ESP32 yeniden baslatiliyor...</p></div>");
+        rebootDisplayRequested.store(true, std::memory_order_release);
         delay(1000);
         ESP.restart();
     });

@@ -16,6 +16,9 @@
 #include <esp_arduino_version.h>
 #include "driver/ledc.h"
 #include "esp_wifi.h"
+#include "eeprom_mutex.h"
+#include "dht11_sensor.h"
+#include <LittleFS.h> // Pusula kartindaki APRS sembol ikonlarini (data/icons/*.png) sunmak icin
 
 // ============================================================
 // LORA ALT SISTEMI (bagimsiz modul - bkz. Lora_main.cpp, Lora_globals.h)
@@ -36,19 +39,23 @@ void startLoraTask();
 // edebilmek icin dar (narrow) bir extern - Lora_main.cpp'de tanimli gercek sembole
 // baglanir, Lora_globals.h'nin tamamini include etmeye gerek yok.
 extern TaskHandle_t loraTaskHandle;
+// Ayni dar-extern mantigi: TWDT (task watchdog) fonksiyonlari Lora_globals.h'de
+// bildirilip globals.cpp'de tanimli - networkTask (bu dosyada) kendini izlemeye
+// alabilsin diye sadece bu 3 fonksiyon tek tek tanitiliyor (bkz. kararlilik
+// denetimi notu: eskiden SADECE loraTask TWDT'ye kayitliydi).
+extern void initWatchdogSystem();
+extern void addThisTaskToWatchdog(const char* taskName);
+extern void feedWatchdog();
 
 // EEPROM.begin() artik TUM sketch icin BURADA TEK SEFER cagriliyor (asagida,
-// mevcut EEPROM.begin(EEPROM_SIZE) yerine). AFSK projesi 0x000-0x4AF (EEPROM_SIZE=1200)
-// araligini kullaniyor, LoRa projesi ise kendi adreslerini LORA_EEPROM_BASE (0x4B0)
-// ile kaydirip 0x4B0'dan itibaren kullaniyor (bkz. Lora_globals.h EEPROM_ADDR_* tanimlari).
-// Toplam alan: LORA_EEPROM_BASE + LoRa'nin en yuksek adresi (EEPROM_ADDR_AP_PASS+LEN = 0x222)
-// = 0x4B0 + 0x222 = 0x6D2 (1746 bayt). Bolluk payiyla 2048'e yuvarlandi.
-#define COMBINED_EEPROM_SIZE 2048
+// mevcut EEPROM.begin(EEPROM_SIZE) yerine). COMBINED_EEPROM_SIZE artik config.h'de
+// tanimli (hem burada hem /reset_eeprom gibi baska yerlerin AYNI degeri gorebilmesi icin
+// - bkz. config.h'deki detayli not).
 
 // ============================================================
 // EKRAN SECIMI (Web arayuzunden ayarlanir)
 // ============================================================
-int display_type = DISPLAY_NONE; // Varsayilan: ekransiz, EEPROM'dan yuklenir
+int display_type = DISPLAY_OLED; // Varsayilan: OLED (I2C), EEPROM'dan yuklenir
 
 // ============================================================
 // DEPREM ALARMI
@@ -78,16 +85,16 @@ String static_dns = "8.8.8.8";
 // Calisma suresi (saat). 1-720 saat arası ayarlanabilir.
 int run_duration_hour = 1;
 
-// RX Hassasiyeti: AGC'nin inemeyecegi TABAN esik degeri (gurultude yanlis tetiklemeyi engeller).
-// Dusuk deger = daha hassas taban ama gurultuye karsi tolerans azalir.
-// Yuksek deger = daha az hassas taban ama daha temiz. Varsayilan 20, ayarlanabilir (1-100 arasi mantikli).
-volatile int rx_threshold = 20;
+// RX Hassasiyeti: korelatorun (mult_sum) dogrudan karsilastirildigi SABIT esik degeri
+// (bkz. afsk_modem.cpp Schmitt Trigger karari). Dusuk deger = daha hassas ama gurultuye
+// acik; yuksek deger = daha az hassas ama daha temiz. Varsayilan 100 (referans KI4MCW/
+// N1VG TNC ile ayni - bkz. eeprom_store.cpp), buradaki baslangic degeri sadece EEPROM
+// henuz okunmadan once gecerli olan gecici bir deger, loadFromEEPROM() boot'ta ezer.
+volatile int rx_threshold = 100;
 
-// --- YAZILIMSAL AGC (Otomatik Kazanc Kontrolu) ---
-// Donanimsal AGC yerine: sinyal genligini (mult_sum zarfini) surekli izleyip, gercek
-// esigi bu zarfin bir yuzdesi olarak dinamik hesaplar. Boylece ses seviyesi/radyo
-// degistiginde rx_threshold'u elle yeniden ayarlama ihtiyaci buyuk olcude azalir.
-// (Not: Bu ADC'ye giren sinyal zaten kirpilmis/dogmussa duzeltemez - o donanimsal seviye sorunudur.)
+// signal_envelope/ai_noise_floor: karar mekanizmasini ARTIK ETKILEMEZ (fixed-threshold
+// mimarisine gecildi) - sadece web dashboard'daki teshis gostergeleri icin hesaplanir
+// (bkz. afsk_modem.cpp).
 volatile int16_t signal_envelope = 0;      // Kayan tepe (leaky peak) takibi
 volatile int agc_ratio = 35;               // Esigin zarfin yuzde kaci olacagi (1-90 arasi mantikli)
 
@@ -129,6 +136,7 @@ uint8_t sigHistoryIdx = 0; // bir sonraki yazilacak (en eski) slot
 String getActiveSSID();
 String getActivePass();
 bool isBlacklisted(const String& call);
+bool isCallsignBlacklisted(const char* callsign); // Lora_globals.h/config_store.cpp - LoRa kara listesi (bkz. isBlacklisted)
 void checkTaskStacks();
 String getUptimeString();
 void setup();
@@ -174,6 +182,11 @@ String blacklist_calls = "";
 
 // Verilen cagri isaretinin (SSID dahil, orn "TB5O-9") kara listede olup olmadigini kontrol eder.
 bool isBlacklisted(const String& call) {
+    // Iki radyo tarafi (AFSK/LoRa) ayri EEPROM alaninda/web sayfasinda tutulan kendi kara
+    // listesine sahip. Operatorun bir istasyonu bir taraftan engelleyince otomatik olarak
+    // diger taraftan da engellenmesini beklemesi dogal oldugundan, buradan LoRa listesini
+    // de kontrol ediyoruz (bkz. isCallsignBlacklisted, config_store.cpp).
+    if (isCallsignBlacklisted(call.c_str())) return true;
     if (blacklist_calls.length() == 0) return false;
     String upperCall = call;
     upperCall.toUpperCase();
@@ -198,6 +211,16 @@ bool isBlacklisted(const String& call) {
 }
 int beacon_interval = 10; // minutes
 
+// APRS mesaji ile hava durumu komutu (bkz. Afsk_globals.h, weather_cmd.cpp)
+bool weather_cmd_enabled = true;
+WeatherRequest pendingWeatherReq = {{0}, {0}, {0}};
+std::atomic<bool> weatherReqPending(false);
+
+// DHT11 sicaklik/nem sensoru (GPIO41, bkz. dht11_sensor.cpp) - SADECE AFSK tarafinda
+float dht_temp_c = 0;
+float dht_humidity = 0;
+bool  dht_valid = false;
+
 WiFiClient espClient;
 unsigned long lastWifiCheck = 0;
 unsigned long lastAprsCheck = 0;
@@ -221,35 +244,48 @@ unsigned long lastTestTxTime = 0;
 uint32_t led_turn_off_time = 0;
 bool led_is_on = false;
 
-// RX LED (GPIO15): gecerli paket alindiginda kisa sure yanar
-// volatile: Core1 (decode_ax25/loop) yazar, Core0 (networkTask) okur/yazar
-volatile uint32_t rx_led_off_time = 0;
-volatile bool rx_led_is_on = false;
+// Paylasilan TX/RX durum LED'i (GPIO38, bkz. config.h STATUS_LED_PIN). RX (hem AFSK
+// hem LoRa kaynakli) kisa kisa birkac kez yanip soner - TX'in (mainTransmit/mainReceive)
+// tek-uzun-yanmasindan gozle ayirt edilsin diye. volatile: modemTask/loraTask (Core1/
+// Core0) tetikler, networkTask (Core0) servis eder.
+volatile uint8_t rx_led_blink_toggles_left = 0;
+volatile uint32_t rx_led_blink_next_toggle = 0;
 
-// LoRa RX LED blink durumu: AFSK'nin tek-uzun-yanma mantigindan ayri, kisa kisa
-// birkac kez yanip sonme icin toggle sayaci tutar. volatile: loraTask (Core0) yazar,
-// networkTask (Core0) servis eder - farkli gorevler oldugu icin volatile gerekli.
-volatile uint8_t lora_rx_blink_toggles_left = 0;
-volatile uint32_t lora_rx_blink_next_toggle = 0;
-
-// LoRa paketi alindiginda cagirilir: RX LED'i BLINK_COUNT kez kisa kisa yakip sondurmek
-// icin toggle sayacini baslatir - gercek yanip sonme serviceLoraRxLedBlink() icinde,
-// non-blocking sekilde (delay() YOK) networkTask dongusunde yapilir.
-void triggerLoraRxLedBlink() {
-    lora_rx_blink_toggles_left = LORA_RX_LED_BLINK_COUNT * 2; // her blink = ON + OFF (2 toggle)
-    lora_rx_blink_next_toggle = millis();
+// RX (AFSK veya LoRa) paketi alindiginda cagirilir: LED'i RX_LED_BLINK_COUNT kez kisa
+// kisa yakip sondurmek icin toggle sayacini baslatir - gercek yanip sonme
+// serviceRxLedBlink() icinde, non-blocking sekilde (delay() YOK) networkTask
+// dongusunde yapilir. Zaten devam eden bir blink varsa baştan baslatir (son paket kazanir).
+void triggerRxLedBlink() {
+    rx_led_blink_toggles_left = RX_LED_BLINK_COUNT * 2; // her blink = ON + OFF (2 toggle)
+    rx_led_blink_next_toggle = millis();
 }
 
 // networkTask dongusunde her turda cagirilir. Kalan toggle sayisi CIFT ise LED'i yakar,
-// TEK ise sondurur - boylece 6 toggle = 3 tam yanip-sonme dongusu tamamlanir.
-void serviceLoraRxLedBlink() {
-    if (lora_rx_blink_toggles_left == 0) return;
-    if (millis() < lora_rx_blink_next_toggle) return;
+// TEK ise sondurur.
+void serviceRxLedBlink() {
+    if (rx_led_blink_toggles_left == 0) return;
+    if (millis() < rx_led_blink_next_toggle) return;
 
-    bool turnOn = (lora_rx_blink_toggles_left % 2) == 0;
-    digitalWrite(RX_LED_PIN, turnOn ? HIGH : LOW);
-    lora_rx_blink_toggles_left--;
-    lora_rx_blink_next_toggle = millis() + LORA_RX_LED_BLINK_MS;
+    bool turnOn = (rx_led_blink_toggles_left % 2) == 0;
+    digitalWrite(STATUS_LED_PIN, turnOn ? HIGH : LOW);
+    rx_led_blink_toggles_left--;
+    rx_led_blink_next_toggle = millis() + RX_LED_BLINK_MS;
+}
+
+// OLED guc anahtari (SI2302, GPIO15, bkz. config.h OLED_POWER_PIN/OLED_POWER_ON/OFF).
+bool oled_power_en = true; // Varsayilan ACIK - loadFromEEPROM() gercek kayitli degeri uygular
+
+void setOledPower(bool on) {
+    oled_power_en = on;
+    digitalWrite(OLED_POWER_PIN, on ? OLED_POWER_ON : OLED_POWER_OFF);
+}
+
+// Nextion guc anahtari (SI2302, GPIO17, bkz. config.h NEXTION_POWER_PIN/NEXTION_POWER_ON/OFF).
+bool nextion_power_en = true; // Varsayilan ACIK - loadFromEEPROM() gercek kayitli degeri uygular
+
+void setNextionPower(bool on) {
+    nextion_power_en = on;
+    digitalWrite(NEXTION_POWER_PIN, on ? NEXTION_POWER_ON : NEXTION_POWER_OFF);
 }
 
 // Statistics
@@ -268,6 +304,11 @@ volatile uint32_t missedSampleCount = 0; // ISR zamaninda islenemeyip interpolas
 // kirpilmadan once) ayrica tutuyoruz. Ornegin 50+ ornek = ~3.75ms+ tek bir donma, birkac AFSK bitini
 // tamamen siler ve CRC hatasina yol acar; oysa surekli 1-2 orneklik sapmalar byte kaybina yol acmaz.
 volatile uint32_t maxMissedBurst = 0;
+// Ring buffer (rx_ring) doluyken dusurulen paket sayisi - once sessizce atiliyordu, artik izlenebilir.
+volatile uint32_t ringOverflowCount = 0;
+// Sadece zaman penceresine dayanarak (cagri isareti eslesmesi olmadan) "yanki" sayilip
+// crcErrorCount'a hic yansitilmayan CRC hatalarinin sayaci - tanisal amacli.
+volatile uint32_t timingOnlyEchoCount = 0;
 
 // Telemetri
 uint16_t telemetry_seq = 0;
@@ -286,7 +327,7 @@ uint8_t msg_history_count = 0;
 // --- KAYITLI BULTEN ON-AYARLARI (Web'den duzenlenir, EEPROM'a yazilir) ---
 // Ilk kurulumda (EEPROM bos) slot 1 asagidaki varsayilan metinle gelir, digerleri bostur.
 String bulletin_text[BLN_PRESET_COUNT] = {
-    "Ey insanlar yakıtı taş ve ates olan cehennem atesinden kendinizi koruyun.",
+    "Ey insanlar yakiti tas ve ates olan cehennem atesinden kendinizi koruyun.",
     "", "", "", ""
 };
 String bulletin_slot[BLN_PRESET_COUNT] = {"1", "2", "3", "4", "5"};
@@ -295,8 +336,7 @@ int bulletin_auto_interval = 0; // dakika, 0 = otomatik gonderim kapali
 unsigned long lastBulletinAutoTime = 0;
 uint8_t bulletinAutoIdx = 0;
 
-// ESP32 DDS / Modem Timer
-hw_timer_t * modem_timer = NULL;
+// ESP32 DDS / Modem
 TaskHandle_t modemTaskHandle = NULL;
 TaskHandle_t networkTaskHandle = NULL;
 TaskHandle_t displayTaskHandle = NULL;
@@ -344,18 +384,26 @@ String getUptimeString() {
 }
 
 void setup() {
-    // --- ACILIS SELAMLAMA (GPIO15 RX LED & GPIO17 TX LED 2 kez yanip soner) ---
-    pinMode(RX_LED_PIN, OUTPUT);
-    pinMode(TX_LED_PIN, OUTPUT);
-    digitalWrite(RX_LED_PIN, LOW);
-    digitalWrite(TX_LED_PIN, LOW);
+    // --- OLED GUCU (SI2302, GPIO15) VE NEXTION GUCU (SI2302, GPIO17): cold-boot'ta
+    // GUVENLI VARSAYILAN olarak HER IKISI DE KAPALI baslatilir (pinMode hemen sonrasinda,
+    // MOSFET gate'i asla floating kalmasin diye). Gercek ACMA islemi - EEPROM'daki kayitli
+    // tercihe gore VE birbirinden kademeli/gecikmeli olarak - loadFromEEPROM() icinde yapilir
+    // (bkz. eeprom_store.cpp notu). Pil ile calisirken iki SI2302'nin ayni anda devreye girip
+    // ani akim cekislerinin UST USTE binmesi ESP32-S3'u brownout'a dusurup restart donguye
+    // sokabiliyordu - kademeli acilis bu yuk cakismasini onler.
+    pinMode(OLED_POWER_PIN, OUTPUT);
+    digitalWrite(OLED_POWER_PIN, OLED_POWER_OFF);
+    pinMode(NEXTION_POWER_PIN, OUTPUT);
+    digitalWrite(NEXTION_POWER_PIN, NEXTION_POWER_OFF);
+
+    // --- ACILIS SELAMLAMA (GPIO38 paylasimli TX/RX LED 2 kez yanip soner) ---
+    pinMode(STATUS_LED_PIN, OUTPUT);
+    digitalWrite(STATUS_LED_PIN, LOW);
 
     for (uint8_t i = 0; i < 2; i++) {
-        digitalWrite(RX_LED_PIN, HIGH);
-        digitalWrite(TX_LED_PIN, HIGH);
+        digitalWrite(STATUS_LED_PIN, HIGH);
         delay(250);
-        digitalWrite(RX_LED_PIN, LOW);
-        digitalWrite(TX_LED_PIN, LOW);
+        digitalWrite(STATUS_LED_PIN, LOW);
         delay(200);
     }
 
@@ -377,11 +425,26 @@ void setup() {
         default:              Serial.println("Bilinmeyen (" + String((int)resetReason) + ")"); break;
     }
 
+    // EEPROM'a Core0/Core1 gorevlerinden es zamanli erisimi (networkTask/loraTask'in
+    // web kaydetme islemleri ile modemTask'in APRS mesaj-komutu EEPROM yazimi) güvenli
+    // hale getiren mutex - herhangi bir EEPROM erisiminden ONCE kurulmali (bkz. eeprom_mutex.h).
+    eepromMutexInit();
+
+    // DHT11 sicaklik/nem sensoru (GPIO41) - SADECE AFSK beacon'ina eklenir (bkz. config.h)
+    initDHT11();
+
     // Tum sketch (AFSK + LoRa) icin TEK EEPROM.begin() cagrisi - bkz. COMBINED_EEPROM_SIZE
     // tanimindaki not. LoRa tarafi (Lora_main.cpp: loraSetup()) artik KENDI EEPROM.begin()'ini
     // cagirmiyor.
     EEPROM.begin(COMBINED_EEPROM_SIZE);
     loadFromEEPROM();
+
+    // Pusula kartindaki APRS sembol ikonlari (data/icons/*.png, ~53KB/96 dosya) buradan
+    // sunulur - partitions.csv'deki "spiffs" bolumu (128KB) icin. true=format gerekirse
+    // (ilk acilista veya bozulma durumunda) otomatik formatlar, cihazi kilitlemez.
+    if (!LittleFS.begin(true)) {
+        Serial.println("[LittleFS] Baslatma hatasi - pusula ikonlari sunulamayacak (Arduino IDE 1.8.x: Tools > ESP32 LittleFS Data Upload ile data/ klasorunu yuklediginizden emin olun).");
+    }
 
     // ============================================================
     // AG / AP / WEB ARAYUZU - EEPROM'daki WiFi ağlarını tara ve bağlan
@@ -536,6 +599,11 @@ void setup() {
 
     setupWeb();
 
+    // TWDT (task watchdog) sistemini, herhangi bir gorev olusturulmadan/kendini
+    // kaydetmeden ONCE kur - aksi halde networkTask/modemTask/loraTask'in kendi
+    // govdelerinde yapacagi addThisTaskToWatchdog() cagrisi sessizce basarisiz olabilir.
+    initWatchdogSystem();
+
     // Ag/Web/APRS-IS gorevini Core 0'a sabitle - modemTask (Core 1) ile artik
     // ASLA ayni cekirdegi paylasmaz (bkz. networkTask tanimindaki aciklama).
     // networkTask, server.handleClient()'i cagirdigi icin web arayuzunun cevap
@@ -559,19 +627,14 @@ void setup() {
     pinMode(PTT_PIN, OUTPUT);
     digitalWrite(PTT_PIN, LOW);
 
-    // BIRLESIK SKETCH NOTU: Fiziksel olarak TEK bir OLED var ve onu artik SADECE
-    // LoRa tarafinin paylasilan surucusu (Lora_display_ui.cpp / u8g2, bkz. o dosyadaki
-    // "PAYLASILAN TEK OLED" notu) yonetiyor - hem AFSK hem LoRa durum sayfalarini kendi
-    // rotasyonunda gosteriyor. AFSK'nin KENDI BAGIMSIZ ekran surucusu (bu dosya,
-    // initDisplayHardware()/displayTask()) EEPROM'da display_type=OLED kayitliysa
-    // (web arayuzundeki eski "Ekran" ayari) hala devreye girip AYNI I2C hattina FARKLI/
-    // TERS SDA-SCL pin atamasiyla (config.h: OLED_SDA_PIN/OLED_SCL_PIN) erismeye
-    // calisirdi - iki bagimsiz surucu es zamanli olarak ayni fiziksel OLED'i/I2C
-    // hattini zit pin atamasiyla yonetmeye calisinca ekran hicbir sey gostermiyordu
-    // (saha testinde dogrulandi: iki taraf da Wire.begin() cagiriyor ama SDA/SCL
-    // pinleri ters). display_type'i burada zorla DISPLAY_NONE yaparak bu ikinci
-    // surucunun asla aktif olmamasini garanti ediyoruz.
-    display_type = DISPLAY_NONE;
+    // BIRLESIK SKETCH NOTU: Fiziksel olarak TEK bir OLED var ve onu SADECE LoRa
+    // tarafinin paylasilan surucusu (Lora_display_ui.cpp / u8g2, bkz. o dosyadaki
+    // "PAYLASILAN TEK OLED" notu) yonetiyor - hem AFSK hem LoRa durum sayfalarini
+    // (deprem alarmi dahil) kendi rotasyonunda gosteriyor. AFSK'nin eskiden burada
+    // bulunan KENDI BAGIMSIZ OLED surucusu (ayri Wire.begin(), ters SDA/SCL pin
+    // atamasiyla ayni I2C hattina erisip ekranin hicbir sey gostermemesine yol acan
+    // ikinci surucu) TAMAMEN KALDIRILDI - initDisplayHardware()/displayTask() artik
+    // sadece opsiyonel Nextion (UART) ekranini ele aliyor, OLED'e hic dokunmuyor.
     initDisplayHardware();
 
     // ============================================================
@@ -592,14 +655,12 @@ void setup() {
         ledcWrite(PWM_CHANNEL, 128);
 #endif
 
-        // ADC Setup (default 12 bit, 0-4095)
+        // ADC Setup (default 12 bit, 0-4095) - VBAT (analogReadMilliVolts, farkli ADC1
+        // kanali) HALA bu Arduino-katmani ayarini kullaniyor, o yuzden burada kaliyor.
+        // RX icin ADC_PIN artik analogRead() ile DEGIL, asagidaki initContinuousAdc()
+        // (ESP-IDF adc_continuous/DMA surucusu) ile okunuyor - kendi attenuation ayarini
+        // (ADC_ATTEN_DB_11, eski ADC_11db ile AYNI) kendi pattern config'inde yapiyor.
         analogReadResolution(12);
-        // Donanimsal ses devresi DC Bias burada 1.65V (3.3V beslemenin tam yarisi, direnc bolucu ile).
-        // ADC_2_5db'nin dogrusal tam skalasi ~0-1.25V'dir - 1.65V bias bu araligin UZERINDE kalip
-        // ADC'yi surekli doygunluga (clipping) itiyordu, bu da zayif/degisken genlikli sinyallerde
-        // (orn. FT2D gibi el telsizleri) kararsiz decode'a yol aciyordu.
-        // 11dB araligi ~0-3.3V oldugundan 1.65V bias tam ortada kalir, iki yonde de maksimum headroom saglanir.
-        analogSetPinAttenuation(ADC_PIN, ADC_11db);
 
         // Create Modem Task pinned to Core 1 (Priority 10, higher than loop)
         xTaskCreatePinnedToCore(modemTask, "modemTask", 4096, NULL, 10, &modemTaskHandle, 1);
@@ -610,19 +671,11 @@ void setup() {
             xTaskCreatePinnedToCore(displayTask, "displayTask", 6144, NULL, 1, &displayTaskHandle, 0);
         }
 
-        // Setup Single Hardware Timer (1MHz base) - AP/Web zaten ayakta oldugundan
-        // bu noktadan itibaren baslayan 13.2kHz'lik kesme artik WiFi/HTTP kurulumuyla
-        // yarismiyor.
-#if ESP_ARDUINO_VERSION >= ESP_ARDUINO_VERSION_VAL(3, 0, 0)
-        modem_timer = timerBegin(1000000);
-        timerAttachInterrupt(modem_timer, &onModemTimer);
-        timerAlarm(modem_timer, 75, true, 0); // Start in RX mode (13.2kHz)
-#else
-        modem_timer = timerBegin(0, 80, true);
-        timerAttachInterrupt(modem_timer, &onModemTimer, true);
-        timerAlarmWrite(modem_timer, 75, true);
-        timerAlarmEnable(modem_timer);
-#endif
+        // Surekli (DMA) ADC ornekleme baslat - AP/Web zaten ayakta oldugundan bu
+        // noktadan itibaren baslayan 13.3kHz'lik DMA akisi WiFi/HTTP kurulumuyla
+        // yarismiyor. Eski donanim zamanlayici/ISR (timerBegin/onModemTimer) YERINE
+        // gecti - bkz. Afsk_globals.h/config.h'deki detayli aciklama.
+        initContinuousAdc();
     } else {
         Serial.println("[AFSK] Alt sistem PASIF (Sistem ayarlarindan kapatilmis) - modem donanimi kurulmadi.");
     }
@@ -800,57 +853,72 @@ void handleNetwork() {
 // gereksiz restart attigi goruldu - guvenilir olmadigi icin KALDIRILDI. Gercek donma tespiti
 // icin daha saglam bir yontem (orn. modemTask'in kendi heartbeat'i + capraz dogrulama) gerekiyor,
 // simdilik sadece kullanicinin acikca istedigi sureli restart birakildi.
-// NOT: Otomatik (run_duration_hour tabanli) restart tetiklemesi KALDIRILDI - kullanici
-// artik sistemin SADECE dashboard'daki "Reboot" butonuna tiklandiginda yeniden
-// baslamasini istiyor, arka planda kendiliginden/sebepsiz restart istemiyor. Fonksiyon
-// (ve run_duration_hour ayari/EEPROM alani/web arayuzu) geriye donuk uyumluluk icin
-// oldugu gibi birakildi - sadece periyodik tanılama logu basmaya devam ediyor, ESP.restart()
-// cagrisi yapmiyor.
+// Otomatik (run_duration_hour tabanli) restart: kullanici acikca "run_duration_hour
+// dolunca kendiliginden restart at" istedi (bkz. web arayuzundeki "Calisma Suresi"
+// ayari) - bu yuzden geri getirildi. NOT: run_duration_hour EEPROM'da 720 saate (30
+// gun) kadar izin veriyor; millis() ~49 gunde bir tasar (overflow), bu yuzden 30 gun
+// sinirinda tasma riski yok - "now < target" karsilastirmasi guvenli.
 static void checkRuntimeRestart() {
     if (run_duration_hour < 1) run_duration_hour = 1; // Minimum 1 saat
 
     uint32_t now = millis();
     uint32_t target = (uint32_t)run_duration_hour * 3600000UL;
-    (void)target; // artik restart tetiklemek icin kullanilmiyor, sadece log mesajinda
 
-    // Her 60 saniyede bir debug logu bas - istege baglı diagnostik amacli, restart YOK
+    if (now >= target) {
+        Serial.println("[RUNTIME] Calisma suresi (" + String(run_duration_hour) + " saat) doldu - "
+                        "otomatik yeniden baslatiliyor...");
+        delay(500); // Serial cikisi ve bekleyen islemler icin kisa pay
+        ESP.restart();
+    }
+
+    // Her 60 saniyede bir debug logu bas - istege baglı diagnostik amacli
     static uint32_t lastDebugLog = 0;
     if (now - lastDebugLog >= 60000) {
-        Serial.println("[RUNTIME] uptime=" + String(now/1000) + "s (otomatik restart devre disi, sadece manuel Reboot butonu ile yeniden baslar)");
+        uint32_t remainingSec = (target > now) ? (target - now) / 1000 : 0;
+        Serial.println("[RUNTIME] uptime=" + String(now/1000) + "s, restart'a kalan=" + String(remainingSec) + "s (hedef: " + String(run_duration_hour) + " saat)");
         lastDebugLog = now;
     }
 }
 
 void networkTask(void *pvParameters) {
+    addThisTaskToWatchdog("networkTask");
     while (1) {
+        feedWatchdog();
         // AFSK'ya ozel islevler SADECE afsk_enabled iken calisir - "Pasif" durumunda
         // GPS okuma, beacon/bulten/test-modu/TX kuyrugu/IS-gate kuyrugu tamamen durur.
         // server.handleClient() (hem AFSK hem LoRa dashboard'u icin) ve genel gorev
         // saglik kontrolleri (checkTaskStacks) HER ZAMAN calismaya devam eder - boylece
         // AFSK "Pasif" iken bile web arayuzunden tekrar "Aktif" yapilabilir.
-        if (afsk_enabled) {
+        // OTA yuklemesi surerken (bkz. Afsk_web_dashboard.cpp: ota_in_progress notu) AFSK'nin
+        // agir periyodik isleri atlanir - server.handleClient()'e (upload'u gercekten islleyen
+        // cagri) daha fazla CPU zamani/oncelik birakilir ve upload sirasinda GPS/beacon/TX
+        // kuyrugu gibi islerin tetikleyecegi ekstra gecikme/yaris riski ortadan kalkar.
+        if (afsk_enabled && !ota_in_progress) {
             handleGPS();
             handleNetwork();
+            handleDHT11(); // GPIO41'den sicaklik/nem okur (seyrek, bkz. DHT11_READ_INTERVAL_MS) - handleBeacon bunu kullanir
             handleBeacon();
             handleBulletinAuto(); // Kayitli bultenleri belirli periyotta sirayla RF'den yollar
             handleTestMode();   // Test Modu: aktifse 10sn'de bir RF'den test paketi yollar
             handleTxQueue();    // TX Kuyruğunu işle
             handleIsGateQueue(); // Baglanti kopukken bekletilen IS gate paketlerini gonder
+            handleWeatherQueue(); // RF'ten gelen "IL ILCE HAVA" komutlarini isleyip APRS mesaji ile cevaplar
             saveMaxBurstIfNeeded(); // En uzun tek donma yeni rekor kirdiysa EEPROM'a kaydet
+        }
+        // Guvenlik agi: upload yarida kalirsa (baglanti koptu, UPLOAD_FILE_END hic gelmedi)
+        // ota_in_progress sonsuza dek takili kalip AFSK islevlerini kalici olarak durdurmasin.
+        if (ota_in_progress && (millis() - otaStartMillis) > 120000UL) {
+            Serial.println("[OTA] Guvenlik zaman asimi: 120s aktivite yok, normal calismaya donuluyor.");
+            ota_in_progress = false;
         }
         checkTaskStacks(); // Gorev yiginlarinin tasmaya yaklasip yaklasmadigini periyodik izle
         checkRuntimeRestart(); // Sadece tanilama logu basar, artik restart tetiklemiyor
         server.handleClient();
 
-        // LoRa RX LED blink servisi oncelikli: aktifken AFSK'nin tek-atim sondurme
-        // mantigi devre disi kalir, boylece ikisi ayni pini (GPIO15) yarismaz.
-        if (lora_rx_blink_toggles_left > 0) {
-            serviceLoraRxLedBlink();
-        } else if (rx_led_off_time > 0 && millis() >= rx_led_off_time) {
-            // Timer tabanli RX LED sondurme (AFSK paket alimi sonrasi)
-            digitalWrite(RX_LED_PIN, LOW);
-            rx_led_off_time = 0;
-        }
+        // AFSK ve LoRa artik AYNI blink mekanizmasini (triggerRxLedBlink/GPIO38) paylasiyor,
+        // bu yuzden eskisi gibi "hangi kaynak oncelikli" arbitrasyonuna gerek yok - hangisi
+        // son tetiklediyse blink dizisi ondan devam eder.
+        serviceRxLedBlink();
 
         vTaskDelay(pdMS_TO_TICKS(2)); // WiFi/TCP yigininin nefes almasi icin kisa yield
     }
@@ -860,6 +928,11 @@ void loop() {
     // Ekran guncellemesi ayri bir Core 0 gorevinde (bkz. displayTask), ag/web isleri de
     // ayri bir Core 0 gorevinde (bkz. networkTask) - bu sayede loop() (Core 1, modemTask
     // ile ayni cekirdek) sadece hafif/hizli isleri yapar ve modem zamanlamasini bozmaz.
+
+    // OTA yuklemesi sirasinda networkTask'in talep ettigi ADC durdur/baslat islemini
+    // BURADA (Arduino'nun ana gorevi, adc_continuous_start()'i ORIJINAL cagiran gorevle
+    // AYNI baglam) gerceklestirir - bkz. afsk_modem.cpp pauseContinuousAdc() notu.
+    serviceOtaAdcAction();
 
     // Ring buffer'daki tüm bekleyen paketleri işle (yığılma koruması)
     while (rx_ring_tail != rx_ring_head) {

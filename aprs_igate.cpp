@@ -1,9 +1,84 @@
 #include "Lora_globals.h"
 #include "AprsParser.h"
 
+// DAR (narrow) extern: AFSK ile paylasilan hava durumu sorgu yardimcilari (weather_cmd.cpp,
+// bkz. Afsk_globals.h). Lora_globals.h ile Afsk_globals.h AYNI ceviri biriminde birlikte
+// include EDILEMEZ (EEPROM_ADDR_*/EEPROM_LEN_* makro cakismasi kurali, bkz. config.h'deki
+// notlar) - o yuzden burada sadece bu iki fonksiyonun/degiskenin bildirimi narrow-extern
+// ile alinir, linker seviyesinde gercek tanimlarina (weather_cmd.cpp) baglanir.
+extern bool weather_cmd_enabled;
+bool extractWeatherQuery(const String& rawText, String& outQuery);
+bool lookupWeatherReply(const String& query, String& outReply);
+// op_mode==3 ("I-Gate: AFSK Cagrisiyla"): LoRa'dan duyulan paketler kendi APRS-IS
+// baglantisi/callsign'iyla DEGIL, AFSK'nin zaten acik olan baglantisina (AFSK'nin
+// cagri isaretiyle login olmus) kuyruklanarak gate edilir - bkz. afsk_modem.cpp.
+bool enqueue_is_packet(const String& pkt);
+
 /* Telemetri (TX/RX/DIGI/CONN/VBAT) - sadece bu dosya icinde kullaniliyor */
 static uint16_t telemetrySeq = 0;
 static bool telemetryDefsSent = false;
+
+// LoRa'nin RF'ten kendini "hazirim" diye bildiren ilk beacon'i gidene kadar false -
+// sendIGatePosition() RF gonderimini bu bayrak VE LORA_FIRST_RF_BEACON_DELAY_MS ile
+// kapilar (bkz. Lora_globals.h notu), APRS-IS gonderimi bundan HER ZAMAN bagimsizdir.
+static bool firstLoraRfBeaconSent = false;
+
+// Konum paketinin RF (NOGATE suffixli) govdesini olusturur - sendIGatePosition() ve
+// handleIGateTx()'teki tek-seferlik 1-dakikalik RF anonsu AYNI insa mantigini paylasir.
+static bool buildIGateRfPositionPayload(String& outMsgRF) {
+  char cs[EEPROM_LEN_CALLSIGN + 1] = {0};
+  char tr[EEPROM_LEN_TUR + 1]      = {0};
+  char lati[EEPROM_LEN_LATI + 1]   = {0};
+  char lon[EEPROM_LEN_LONG + 1]    = {0};
+  char tb[EEPROM_LEN_TABLO + 1]    = {0};
+  char ic[EEPROM_LEN_ICON + 1]     = {0};
+  char cm[EEPROM_LEN_COMMENT + 1]  = {0};
+
+  loraEepromReadStringSafe(EEPROM_ADDR_CALLSIGN, cs, EEPROM_LEN_CALLSIGN);
+  loraEepromReadStringSafe(EEPROM_ADDR_TUR,      tr, EEPROM_LEN_TUR);
+  loraEepromReadStringSafe(EEPROM_ADDR_LATI,     lati, EEPROM_LEN_LATI);
+  loraEepromReadStringSafe(EEPROM_ADDR_LONG,     lon,  EEPROM_LEN_LONG);
+  loraEepromReadStringSafe(EEPROM_ADDR_TABLO,    tb,   EEPROM_LEN_TABLO);
+  loraEepromReadStringSafe(EEPROM_ADDR_ICON,     ic,   EEPROM_LEN_ICON);
+  loraEepromReadStringSafe(EEPROM_ADDR_COMMENT,  cm,   EEPROM_LEN_COMMENT);
+
+  String callsign = String(cs);   callsign.trim();
+  String tur      = String(tr);   tur.trim();
+  String lat      = String(lati); lat.trim();
+  String lonStr   = String(lon);  lonStr.trim();
+  String tablo    = String(tb);   tablo.trim();
+  String icon     = String(ic);   icon.trim();
+  String comment  = String(cm);   comment.trim();
+
+  if (callsign.length() < 3 || lat.length() < 7 || lonStr.length() < 8) return false;
+
+  if (tur.length() == 0)   tur = "!";
+  if (tablo.length() == 0) tablo = "/";
+  if (icon.length() == 0)  icon  = ">";
+
+  char msgBuf[256];
+  String rfPathSuffix = (readOpMode() == 1) ? "" : ",NOGATE";
+  snprintf(msgBuf, sizeof(msgBuf), "%s>APLIFP%s:%s%s%s%s%s %s",
+           callsign.c_str(), rfPathSuffix.c_str(), tur.c_str(), lat.c_str(), tablo.c_str(), lonStr.c_str(), icon.c_str(), comment.c_str());
+  outMsgRF = msgBuf;
+  return true;
+}
+
+// Sistem acildiktan sonra LoRa'nin ilk RF "hazirim" beacon'ini bir kez gonderir - normal
+// periyodik dongudan (handleIGateTx, EEPROM'daki dakika degerine gore) TAMAMEN BAGIMSIZ,
+// sadece LORA_FIRST_RF_BEACON_DELAY_MS (1 dakika) dolunca tetiklenir. SADECE RF'e gider,
+// APRS-IS'e TEKRAR gondermez (o zaten loraSetup()'ta baglanti kurulur kurulmaz gitmisti).
+static void sendFirstLoraRfBeaconIfDue() {
+  if (firstLoraRfBeaconSent || millis() < LORA_FIRST_RF_BEACON_DELAY_MS) return;
+  firstLoraRfBeaconSent = true;
+
+  String msgRF;
+  if (!buildIGateRfPositionPayload(msgRF) || msgRF.length() == 0) return;
+  Serial.println(F("[BEACON RF] LoRa ilk 'hazirim' beacon'i gonderiliyor (acilistan 1 dakika sonra)..."));
+  if (sendMessage(msgRF)) {
+    Serial.println(F("I-Gate konum paketi LoRa'dan gonderildi"));
+  }
+}
 
 void sendIGatePosition() {
 
@@ -65,8 +140,14 @@ void sendIGatePosition() {
            callsign.c_str(), tur.c_str(), lat.c_str(), tablo.c_str(), lonStr.c_str(), icon.c_str(), comment.c_str());
   String msgIS = msgBuf;
 
-  /* LoRa RF GONDERIMI */
-  if (msgRF.length()) {
+  /* LoRa RF GONDERIMI - sistem acildiktan sonra ilk RF beacon'i en az
+     LORA_FIRST_RF_BEACON_DELAY_MS (1 dakika) gecmeden gonderilmez (pil ile calisirken
+     ekran guc anahtarlarinin akim cekisiyle cakismamasi icin, bkz. Lora_globals.h notu).
+     Bu fonksiyon boot'ta (loraSetup) VE periyodik dongude (handleIGateTx) cagrildigi icin,
+     boot anindaki ilk cagrida RF burada atlanir - gercek ilk RF anonsu sendFirstLoraRfBeaconIfDue()
+     tarafindan tam 1 dakikada, bu periyodik dongudan BAGIMSIZ olarak yapilir. */
+  if (msgRF.length() && (firstLoraRfBeaconSent || millis() >= LORA_FIRST_RF_BEACON_DELAY_MS)) {
+    firstLoraRfBeaconSent = true;
     if (sendMessage(msgRF)) {
       Serial.println(F("I-Gate konum paketi LoRa'dan gonderildi"));
     }
@@ -143,6 +224,39 @@ void sendIGateStatus() {
   } else {
     Serial.println(F("[APRS-IS] Bagli degil, STATUS APRS-IS'e gonderilemedi."));
   }
+}
+
+/* Web "LoRa Test Paketi Gonder" dugmesi icin: SADECE RF'ten (LoRa) tek seferlik bir
+ * test paketi yollar - APRS-IS'e hicbir sey gondermez (saf RF/menzil testi amacli).
+ * Callsign eksik/gecersizse sendMessage() hic cagrilmadan false doner. SADECE loraLoop()
+ * icinden (loraTestTxRequested bayragi uzerinden) cagrilmalidir - bkz. Lora_globals.h'deki
+ * notu (sendMessage() SX1268/RadioLib SPI'sini kullanir, bu da SADECE loraTask baglaminda
+ * guvenlidir). */
+bool sendLoraTestPacket() {
+  char cs[EEPROM_LEN_CALLSIGN + 1] = {0};
+  loraEepromReadStringSafe(EEPROM_ADDR_CALLSIGN, cs, EEPROM_LEN_CALLSIGN);
+  String callsign = String(cs); callsign.trim();
+
+  if (callsign.length() < 3) {
+    Serial.println(F("[TEST TX] HATA: Callsign gecersiz, test paketi gonderilemedi."));
+    return false;
+  }
+
+  // Ayni NOGATE mantigi (bkz. sendIGatePosition()/sendIGateStatus()): Sadece Digipeat
+  // modu disinda, bu test paketinin baska bir I-Gate tarafindan yanlislikla APRS-IS'e
+  // gate edilmemesi icin NOGATE eklenir (zaten bu fonksiyon kendisi APRS-IS'e hicbir
+  // sey gondermiyor, sadece RF'teki digerlerinin davranisini kontrol eder).
+  String rfPathSuffix = (readOpMode() == 1) ? "" : ",NOGATE";
+
+  char buf[100];
+  snprintf(buf, sizeof(buf), "%s>APLIFP%s:>Test Paketi - LoRa I-Gate #%d",
+           callsign.c_str(), rfPathSuffix.c_str(), loraTxCount + 1);
+  String packet = buf;
+
+  Serial.println("[TEST TX] Test paketi gonderiliyor: " + packet);
+  bool ok = sendMessage(packet);
+  Serial.println(ok ? F("[TEST TX] Basarili.") : F("[TEST TX] Basarisiz!"));
+  return ok;
 }
 
 /* APRS Telemetri tanim paketleri (PARM./UNIT./EQNS.) - aprs.fi'nin degerleri
@@ -250,6 +364,18 @@ void handleIGateTx() {
     statusScheduleMillis = now;
   }
 
+  // LoRa'nin RF'ten kendini "hazirim" diye bildirmesi - normal periyodik dongudan
+  // (yukarida, EEPROM'daki dakika degerine gore) TAMAMEN BAGIMSIZ, sadece acilistan
+  // 1 dakika sonra bir kez tetiklenir (bkz. Lora_globals.h LORA_FIRST_RF_BEACON_DELAY_MS notu).
+  // ONEMLI: BILEREK yukaridaki periyodik bloktan SONRA cagriliyor - periodMin=1 (minimum
+  // izin verilen deger) ayarliysa, ilk periyodik dongu TAM OLARAK 1 dakikada ayni tikte
+  // tetiklenebilir; sendIGatePosition() kendi icinde zaten "millis()>=LORA_FIRST_RF_BEACON_DELAY_MS"
+  // kontrolu yaptigi icin o durumda RF'i KENDISI gonderip firstLoraRfBeaconSent'i true yapar -
+  // asagidaki cagri bu bayragi gorup atlar, boylece ayni tikte CIFT RF gonderimi onlenir
+  // (sira ONEMLI: eger bu cagri yukarida olsaydi o, firstLoraRfBeaconSent'i ONCE true yapar,
+  // sonra yukaridaki periyodik blok da ayni bayragi "zaten hazir" sanip IKINCI kez gonderirdi).
+  sendFirstLoraRfBeaconIfDue();
+
   // Zamanlanmis status paketi
   if (statusScheduled && (now - statusScheduleMillis) >= STATUS_DELAY_MS) {
     statusScheduled = false;
@@ -339,7 +465,7 @@ void processLoRaPacket() {
 
 
   loraRxCount++;
-  triggerLoraRxLedBlink(); // RX LED (GPIO15): 3 kez kisa kisa yanip soner (AFSK'tan ayirt edilsin diye)
+  triggerRxLedBlink(); // RX LED (GPIO38): RX_LED_BLINK_COUNT kez kisa kisa yanip soner
 
   float rssi = Lora_Module.getRSSI();
   float snr = Lora_Module.getSNR();
@@ -366,6 +492,12 @@ void processLoRaPacket() {
   Serial.println("Ayrıştırılan APRS Tipi: " + p.type);
   Serial.println("Kaynak: " + p.header.from + " | Hedef: " + p.header.to);
 
+  if (p.type == "object") {
+    Serial.println("[Obje] Ad: " + p.pos.objectName +
+                    " | Durum: " + String(p.pos.objectKilled ? "SILINDI" : "AKTIF") +
+                    " | Konum: " + String(p.pos.lat, 5) + "," + String(p.pos.lon, 5));
+  }
+
   // Kara listedeki bir istasyondan gelen paket sistemde hicbir sekilde islenmez:
   // digipeat edilmez, APRS-IS'e gonderilmez. Sadece varligi loglanir,
   // paket tamamen yok sayilir (bkz. isCallsignBlacklisted(), config_store.cpp).
@@ -377,14 +509,78 @@ void processLoRaPacket() {
     return;
   }
 
-  int digiCountBefore = loraDigipeatCount;
-  tryDigipeat(packet);
-  bool wasDigipeated = (loraDigipeatCount > digiCountBefore);
+  // --- APRS MESAJI ILE HAVA DURUMU KOMUTU (LoRa) ---
+  // AFSK'nin aksine LoRa tarafinin ayri bir gercek-zamanli ses-isleme cekirdegi
+  // (Core1/modemTask) yok - processLoRaPacket() zaten Core0/loraTask'in kendi
+  // baglaminda, dogrudan (senkron) calisiyor. Bu yuzden AFSK'daki gibi bir cross-core
+  // kuyruk gerekmiyor - HTTP cagrisi burada dogrudan yapilabilir. Bedel: cagri suren
+  // birkac saniye boyunca (SX1268'in tek paketlik RX tamponu nedeniyle) ikinci bir
+  // LoRa paketi kaybolabilir - nadir/kullanici tetikli bir komut oldugundan kabul
+  // edilebilir (bkz. network.cpp: connectAprsIs() ayni sinif tercih).
+  if (weather_cmd_enabled && p.type == "message" && p.msg.valid) {
+    char myCall[EEPROM_LEN_CALLSIGN + 1] = {0};
+    loraEepromReadStringSafe(EEPROM_ADDR_CALLSIGN, myCall, EEPROM_LEN_CALLSIGN);
+    String addressee = p.msg.toCall; addressee.toUpperCase();
+    String myCallUp = String(myCall); myCallUp.toUpperCase();
+
+    String query;
+    if (addressee == myCallUp && !p.msg.ack && extractWeatherQuery(p.msg.text, query)) {
+      Serial.println("[HAVA] LoRa komutu alindi: " + p.header.from + " -> " + query);
+
+      String reply;
+      lookupWeatherReply(query, reply);
+
+      String call9 = p.header.from;
+      while (call9.length() < 9) call9 += " ";
+
+      // Mesaj numarasi varsa ONCE ack gonderilir - gonderen istasyonun ayni komutu
+      // tekrar tekrar retry etmesini onler (standart APRS mesajlasma kurali).
+      // NOT: sendMessage() parametresi "String&" (const degil) - bir rvalue/gecici
+      // String'i dogrudan baglayamaz, bu yuzden once adlandirilmis degiskenlere atanir
+      // (bkz. tryForwardIsMessage() ayni sekilde yapiyor).
+      if (p.msg.id.length() > 0) {
+        String ackPkt = String(myCall) + ">APLIFP::" + call9 + ":ack" + p.msg.id;
+        sendMessage(ackPkt);
+      }
+      String replyPkt = String(myCall) + ">APLIFP::" + call9 + ":" + reply;
+      sendMessage(replyPkt);
+
+      Serial.println("[HAVA] Cevap gonderildi -> " + p.header.from + ": " + reply);
+
+      digitalWrite(Lora_Tx_Pin, LOW);
+      digitalWrite(Lora_Rx_Pin, HIGH);
+      Lora_Module.startReceive();
+      return; // Hava komutu islendi - normal digipeat/gate akisina hic girmesin
+    }
+  }
+
+  String digipeatedHeader;
+  bool wasDigipeated = tryDigipeat(packet, digipeatedHeader);
 
   bool gatedToIs = false;
 
-  if (aprsClient.connected()) {
+  // op_mode==3 ("I-Gate: AFSK Cagrisiyla"): LoRa kendi APRS-IS baglantisini/callsign'ini
+  // KULLANMAZ - duyulan ham paket AFSK'nin zaten acik olan baglantisina kuyruklanir, server
+  // qAR/qAO'yu AFSK'nin login call'una gore kendisi ekler (bkz. afsk_modem.cpp process_ax25_frame
+  // ayni prensip). LoRa'nin kendi aprsClient baglantisi bu modda SADECE kendi konum/status/
+  // telemetri beacon'u icin kullanilmaya devam eder (sendIGatePosition/Status/Telemetry).
+  if (readOpMode() == 3) {
+    gatedToIs = enqueue_is_packet(packet);
+    if (gatedToIs) {
+      Serial.println("✅ Paket AFSK I-Gate kuyruguna eklendi (AFSK cagrisiyla gate edilecek): " + packet);
+    } else {
+      Serial.println("[i-Gate] AFSK IS kuyrugu dolu, paket gonderilemedi");
+    }
+  } else if (aprsClient.connected()) {
+    // IS'e gate edilen paket, RF'te digipeat edilip edilmedigine bakilmaksizin
+    // HER ZAMAN orijinal (degistirilmemis) path + qAO + kendi call ile gider -
+    // digipeat sirasinda path'te yapilan WIDEn-N->CALL* degisimi (tryDigipeat())
+    // SADECE RF'e tekrar gonderilen kopyayi etkiler, APRS-IS'e giden kopyayi
+    // etkilemez. Kullanici talebi: WIDE1-1/WIDE2-1 gibi aliaslar APRS-IS'teki
+    // paketlerde oldugu gibi gorunsun (eskiden digipeat edilmisse qAR + path'teki
+    // alias yerine CALL* kullaniliyordu, bu davranis kaldirildi).
     String isPacket = addIGateToPacket(p);
+
     if (aprsClient.println(isPacket) > 0) {
       aprsIsCount++;
       lastAprsDataMs = millis(); // FIX: LoRa->IS gonderiminde zaman damgasini guncelle
@@ -449,43 +645,88 @@ static bool digiAlreadySeen(const String& packet) {
   return false;
 }
 
-void tryDigipeat(const String& packet) {
+/* Path'teki ilk kullanilmamis (yildizsiz) bilinen alias'i bulur: WIDEn-N ve
+ * TRACEn-N (n=1..7, N=1..n) ile tek kullanimlik RELAY. Path soldan saga
+ * islendigi icin segmentler arasinda ilk eslesen (en soldaki) alias secilir -
+ * bu, gercek APRS digipeater davranisiyla ayni (alias'lar sirayla tuketilir).
+ * N>1 ise sadece bir eksigine dusurulur (kendi call eklenmez); N==1 ise (veya
+ * RELAY ise) alias kendi CALL* ile degistirilir ve hop tamamen tuketilir. */
+static bool findDigipeatAlias(const String& header, String& outAlias, String& outReplacement, bool& outConsumed) {
+  int searchFrom = header.indexOf('>');
+  if (searchFrom == -1) return false;
+
+  int pos = header.indexOf(',', searchFrom);
+  while (pos != -1) {
+    int segEnd = header.indexOf(',', pos + 1);
+    String seg = (segEnd == -1) ? header.substring(pos + 1) : header.substring(pos + 1, segEnd);
+
+    if (seg.length() > 0 && seg[seg.length() - 1] != '*') {
+      if (seg == "RELAY") {
+        outAlias = seg;
+        outConsumed = true;
+        return true;
+      }
+      const char* prefixes[] = {"WIDE", "TRACE"};
+      for (uint8_t pi = 0; pi < 2; pi++) {
+        String prefix = prefixes[pi];
+        if (seg.startsWith(prefix) && seg.length() == prefix.length() + 3 && seg[prefix.length() + 1] == '-') {
+          char nc = seg[prefix.length()];
+          char Nc = seg[prefix.length() + 2];
+          if (isDigit(nc) && isDigit(Nc)) {
+            int n = nc - '0';
+            int N = Nc - '0';
+            if (n >= 1 && n <= 7 && N >= 1 && N <= n) {
+              outAlias = seg;
+              if (N == 1) {
+                outConsumed = true;
+              } else {
+                outConsumed = false;
+                outReplacement = prefix + String(n) + "-" + String(N - 1);
+              }
+              return true;
+            }
+          }
+        }
+      }
+    }
+
+    if (segEnd == -1) break;
+    pos = segEnd;
+  }
+  return false;
+}
+
+bool tryDigipeat(const String& packet, String& outNewHeader) {
 
   char myCallsign[EEPROM_LEN_CALLSIGN + 1] = {0};
   loraEepromReadStringSafe(EEPROM_ADDR_CALLSIGN, myCallsign, EEPROM_LEN_CALLSIGN);
 
-  if (packet.startsWith(myCallsign)) return;
+  if (packet.startsWith(myCallsign)) return false;
 
   uint8_t opMode = readOpMode();
-  if (opMode == 0) return; // 0 = Sadece I-Gate, digipeat yapma
+  if (opMode == 0 || opMode == 3) return false; // 0/3 = digipeat yapilmayan I-Gate modlari
 
   String newPacket = packet;
   String callWithStar = String(myCallsign) + "*";
 
   int headerEnd = packet.indexOf(':');
-  if (headerEnd == -1) return;
+  if (headerEnd == -1) return false;
   String header = packet.substring(0, headerEnd);
   String payload = packet.substring(headerEnd);
 
   String newHeader = header;
   bool digipeated = false;
 
-
-  if (header.indexOf("WIDE1-1") != -1 && header.indexOf("WIDE1-1*") == -1) {
-    newHeader.replace("WIDE1-1", callWithStar);
-    Serial.println(F("[Digi] WIDE1-1 bulundu, tekrar yayınlanıyor:"));
-    digipeated = true;
-  }
-
-  else if (header.indexOf("WIDE2-2") != -1 && header.indexOf("WIDE2-2*") == -1) {
-    newHeader.replace("WIDE2-2", "WIDE2-1");
-    Serial.println(F("[Digi] WIDE2-2 bulundu, WIDE2-1'e düşürüldü:"));
-    digipeated = true;
-  }
-
-  else if (header.indexOf("WIDE2-1") != -1 && header.indexOf("WIDE2-1*") == -1) {
-    newHeader.replace("WIDE2-1", callWithStar);
-    Serial.println(F("[Digi] WIDE2-1 bulundu, tekrar yayınlanıyor:"));
+  String alias, replacement;
+  bool consumed = false;
+  if (findDigipeatAlias(header, alias, replacement, consumed)) {
+    if (consumed) {
+      newHeader.replace(alias, callWithStar);
+      Serial.println("[Digi] " + alias + " bulundu, tekrar yayınlanıyor:");
+    } else {
+      newHeader.replace(alias, replacement);
+      Serial.println("[Digi] " + alias + " bulundu, " + replacement + "'e düşürüldü:");
+    }
     digipeated = true;
   }
 
@@ -496,7 +737,7 @@ void tryDigipeat(const String& packet) {
     // amacindan (ayni paketin tekrar tekrar RF'e basilmasini onlemek) sapmaz.
     if (digiAlreadySeen(packet)) {
       Serial.println(F("[Digi] Tekrar eden paket, atlaniyor (dedup)."));
-      return;
+      return false;
     }
 
     newPacket = newHeader + payload;
@@ -507,20 +748,14 @@ void tryDigipeat(const String& packet) {
       loraDigipeatCount++;
     }
 
-    // APRS-IS'e de ilet: digipeated paketi qAR,IGATE formatinda gonder
-    // Format: "N0CALL>APRS,MYCALL*,qAR,IGATE:payload"
-    if (aprsClient.connected()) {
-      String isPacket = newHeader + ",qAR," + String(myCallsign) + payload;
-      if (aprsClient.println(isPacket) > 0) {
-        aprsIsCount++;
-        lastAprsDataMs = millis();
-        Serial.print(F("[Digi] Digipeated paket APRS-IS'e gonderildi: "));
-        Serial.println(isPacket);
-      } else {
-        Serial.println(F("[Digi] APRS-IS gonderimi basarisiz (0 byte yazildi)."));
-      }
-    } else {
-      Serial.println(F("[Digi] APRS-IS bagli degil, digipeated paket IS'e gonderilemedi."));
-    }
+    // APRS-IS iletimi artik processLoRaPacket icerisinde wasDigipeated
+    // bayragina gore merkezi olarak yapilmaktadir (cift gonderimi engellemek
+    // ve path icermeyen qAR formatina uymak adina). Path'te kendi call*'imizin
+    // yer aldigi GUNCELLENMIS header'i geri dondururuz ki qAR paketi standart
+    // APRS-IS konvansiyonuna uygun sekilde gercek digipeat path'ini gostersin
+    // (bkz. addIGateToPacket()/processLoRaPacket() - eskiden path tamamen atiliyordu).
+    outNewHeader = newHeader;
+    return true;
   }
+  return false;
 }

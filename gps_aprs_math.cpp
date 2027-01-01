@@ -148,13 +148,104 @@ static long decodeAprsBase91(const String& body4) {
     return v;
 }
 
-// AX.25 payload'undan APRS konum raporunu ayristirir - hem "uncompressed" (DDMM.MM harf
-// metin formati) hem de "compressed" (13 baytlik Base91 ikili format) desteklenir.
-// Desteklenen tipler: '!' / '=' (zaman damgasiz), '@' / '/' (7 karakterlik zaman damgali).
-// Basarili olursa lat/lon/table/code doldurulur ve true doner.
-bool parseAprsPosition(const String& payload, float &lat, float &lon, char &table, char &code) {
+// Mic-E karakter->rakam tablosu: standart APRS101 spec'teki Mic-E kodlamasi, Dire Wolf
+// projesinin decode_aprs.c::mic_e_digit() fonksiyonuyla BIREBIR dogrulanmistir (polarite/
+// isaret hatasi riskini sifira indirmek icin referans alinmistir). '0'-'9' duz rakam,
+// 'A'-'J' ve 'P'-'Y' de AYNI rakami (0-9) temsil eder (farklari SADECE mesaj tipi/N-S-E-W
+// bayraklarindadir, digerleri ayrica kontrol edilir - asagidaki parseMicEPosition'a bak).
+// 'K'/'L'/'Z' bosluk/ambiguity anlamina gelir, digit degeri 0 sayilir. Gecersiz karakterler
+// icin de guvenli varsayilan olarak 0 dondurulur (Dire Wolf da ayni sekilde davranir).
+static int microEDigitValue(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'A' && c <= 'J') return c - 'A';
+    if (c >= 'P' && c <= 'Y') return c - 'P';
+    return 0; // K, L, Z ve gecersiz karakterler
+}
+
+// Mic-E (DTI ' veya `) paketini ayristirir - standart text/compressed formatlardan
+// TAMAMEN FARKLI bir kodlama kullanir: ENLEM, konum payload'inda DEGIL, AX.25 HEDEF
+// cagri isareti alaninda (6 bayt, yukaridaki ozel karakter tablosuyla) saklanir; BOYLAM
+// ise payload'un DTI'dan sonraki ilk 3 baytinda HAM (yazdirilamayan karakterler dahil)
+// bayt degerleriyle kodludur. Algoritma Dire Wolf'un aprs_mic_e() fonksiyonuyla (APRS101
+// spec Mic-E bolumu) birebir dogrulanmis araliklar kullanir - bkz. microEDigitValue notu.
+// destField: hedef adres alaninin TAM 6 karakteri (bosluk FILTRELENMEMIS ham metin).
+static bool parseMicEPosition(const String& destField, const String& payload, float &lat, float &lon, char &table, char &code) {
+    if (destField.length() < 6) return false;
+    // Minimum uzunluk: dti(1) + boylam derece/dakika/yuzde-dakika(3) + hiz/yon(3, kullanilmiyor
+    // ama alan atlanmasi gerekiyor) + sembol kodu(1) + sembol tablosu(1) = 9 bayt.
+    if (payload.length() < 9) return false;
+
+    // --- ENLEM: 6 hedef karakterinden DDMM.hh (derece + dakika.yuzde-dakika) ---
+    int d0 = microEDigitValue(destField[0]);
+    int d1 = microEDigitValue(destField[1]);
+    int d2 = microEDigitValue(destField[2]);
+    int d3 = microEDigitValue(destField[3]);
+    int d4 = microEDigitValue(destField[4]);
+    int d5 = microEDigitValue(destField[5]);
+    lat = d0 * 10 + d1 + (d2 * 1000 + d3 * 100 + d4 * 10 + d5) / 6000.0f;
+
+    // 4./5./6. hedef karakterleri AYRICA (digit degerinden BAGIMSIZ, ham karakter
+    // araligina gore) K/G (N/S), boylam-100-ofset ve D/B (E/W) bayraklarini tasir.
+    char c3 = destField[3], c4 = destField[4], c5 = destField[5];
+    bool south     = (c3 >= '0' && c3 <= '9') || c3 == 'L'; // 'P'-'Z' ise Kuzey (negatiflenmez)
+    bool lonOffset = (c4 >= 'P' && c4 <= 'Z');               // '0'-'9'/'L' ise ofset yok
+    bool west      = (c5 >= 'P' && c5 <= 'Z');               // '0'-'9'/'L' ise Dogu
+    if (south) lat = -lat;
+
+    // --- BOYLAM: payload[1..3] ham bayt degerleri (yazdirilamayan karakterler de dahil) ---
+    uint8_t lonDegByte = (uint8_t)payload[1];
+    float lonDeg;
+    if (lonOffset && lonDegByte >= 118 && lonDegByte <= 127) {
+        lonDeg = lonDegByte - 118;               // 0-9 derece
+    } else if (!lonOffset && lonDegByte >= 38 && lonDegByte <= 127) {
+        lonDeg = (lonDegByte - 38) + 10;         // 10-99 derece
+    } else if (lonOffset && lonDegByte >= 108 && lonDegByte <= 117) {
+        lonDeg = (lonDegByte - 108) + 100;       // 100-109 derece
+    } else if (lonOffset && lonDegByte >= 38 && lonDegByte <= 107) {
+        lonDeg = (lonDegByte - 38) + 110;        // 110-179 derece
+    } else {
+        return false; // gecersiz boylam derecesi baytı - paket bozuk
+    }
+
+    uint8_t lonMinByte = (uint8_t)payload[2];
+    float lonMin;
+    if (lonMinByte >= 88 && lonMinByte <= 97) {
+        lonMin = (lonMinByte - 88) / 60.0f;              // 0-9 dakika
+    } else if (lonMinByte >= 38 && lonMinByte <= 87) {
+        lonMin = ((lonMinByte - 38) + 10) / 60.0f;       // 10-59 dakika
+    } else {
+        return false;
+    }
+
+    uint8_t lonHunByte = (uint8_t)payload[3];
+    if (lonHunByte < 28 || lonHunByte > 127) return false;
+    float lonHun = (lonHunByte - 28) / 6000.0f;          // 0-99 yuzde-dakika
+
+    lon = lonDeg + lonMin + lonHun;
+    if (west) lon = -lon;
+
+    // --- SEMBOL: Mic-E struct'inda SIRA TERS - diger formatlarda "tablo,kod" sirasiyla
+    // yazilirken (orn. "/>"), Mic-E'de bayt dizilimi ONCE kod SONRA tablo'dur (bkz. Dire
+    // Wolf struct aprs_mic_e_s: symbol_code hemen hiz/yon'dan sonra, sym_table_id en sonda). ---
+    code = payload[7];
+    table = payload[8];
+    return true;
+}
+
+// AX.25 payload'undan APRS konum raporunu ayristirir - "uncompressed" (DDMM.MM harf metin
+// formati), "compressed" (13 baytlik Base91 ikili format) VE Mic-E (DTI ' veya `, enlem
+// AX.25 hedef adresinde kodlu) desteklenir. Desteklenen tipler: '!' / '=' (zaman damgasiz),
+// '@' / '/' (7 karakterlik zaman damgali), '\'' / '`' (Mic-E). destField, Mic-E disindaki
+// tipler icin kullanilmaz, bos ("") gecilebilir. Basarili olursa lat/lon/table/code
+// doldurulur ve true doner.
+bool parseAprsPosition(const String& payload, const String& destField, float &lat, float &lon, char &table, char &code) {
     if (payload.length() < 1) return false;
     char t = payload[0];
+
+    if (t == '\'' || t == '`') {
+        return parseMicEPosition(destField, payload, lat, lon, table, code);
+    }
+
     int idx;
     if (t == '!' || t == '=') idx = 1;
     else if (t == '@' || t == '/') idx = 8; // 1 tip karakteri + 7 karakter zaman damgasi (orn "231525z")
@@ -211,6 +302,29 @@ bool parseAprsPosition(const String& payload, float &lat, float &lon, char &tabl
 String extractAprsComment(const String& payload) {
     if (payload.length() < 1) return "";
     char t = payload[0];
+    // Mic-E: sabit 9 baytlik (dti+boylam+hiz/yon+sembol) basligi atla, kalan METNE
+    // dokunulmadan (status/yorum, bazen altitude eki icerir) dondurulur. Bu baslik
+    // ham/yazdirilamayan baytlar icerebildigi icin diger dallardaki genel mantiga
+    // (idx+bodyLen hesabi) sokulmuyor, ayri ele alinir.
+    if (t == '\'' || t == '`') {
+        if (payload.length() <= 9) return "";
+        String rawComment = payload.substring(9);
+        // Mic-E irtifa eki: yorumun TAM BASINDA APRS101 spec'teki 3 base-91 bayt
+        // (irtifa+10000, metre) + sonlandirici '}' bulunabilir (bkz. AprsParser.h'deki
+        // parseMicE() ile AYNI kural/yorum - orada LoRa tarafi icin ayni duzeltme yapildi).
+        // Bu 4 bayt GERCEK/okunabilir yorum metninin PARCASI DEGILDIR - yanlislikla
+        // "4#}439.275MHz..." gibi gosterilmemesi icin, 4. bayt '}' ve ondan ONCEKI 3 bayt
+        // yazdirilabilir base-91 araliginda (33-126) ise bu 4 bayt atilir.
+        if (rawComment.length() >= 4 && rawComment[3] == '}') {
+            uint8_t a0 = (uint8_t)rawComment[0];
+            uint8_t a1 = (uint8_t)rawComment[1];
+            uint8_t a2 = (uint8_t)rawComment[2];
+            if (a0 >= 33 && a0 <= 126 && a1 >= 33 && a1 <= 126 && a2 >= 33 && a2 <= 126) {
+                rawComment.remove(0, 4);
+            }
+        }
+        return rawComment;
+    }
     int idx;
     if (t == '!' || t == '=') idx = 1;
     else if (t == '@' || t == '/') idx = 8;

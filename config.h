@@ -6,35 +6,68 @@
 #define PWM_PIN               5       // Sesi gönderme (TX)
 #define PTT_PIN               7       // Push-to-Talk (Telsizi Mandallama)
 
+// --- DHT11 SICAKLIK/NEM SENSORU (SADECE AFSK tarafinda kullanilir) ---
+#define DHT11_PIN             41      // Tek-hat (OneWire benzeri) veri hatti
+#define DHT11_READ_INTERVAL_MS 60000  // DHT11 donanimsal olarak ~1sn'den sik okunamaz; beacon'a yetecek kadar seyrek okunur
+
 // --- GPS (NMEA) ---
 #define GPS_RX_PIN            16      // ESP32 RX <- GPS TX
-#define GPS_TX_PIN            -1      // Kullanilmiyor (GPS'e veri gonderilmiyor, GPIO17 TX LED icin ayrildi)
+#define GPS_TX_PIN            -1      // Kullanilmiyor (GPS'e veri gonderilmiyor)
 #define GPS_BAUD              9600
 #define GPS_FIX_TIMEOUT_MS    15000   // Bu sure boyunca gecerli cumle gelmezse fix kaybedilmis sayilir
 
-// --- DURUM LED'LERI ---
-#define RX_LED_PIN            15      // Gecerli paket alindiginda yanar (kisa sure)
-#define TX_LED_PIN            17      // RF verici (TX) aktifken yanar
-#define RX_LED_ON_MS          1500    // AFSK: gecerli paket alindiginda RX LED'in bir kez yanik kalacagi sure (1.5 saniye)
+// --- AFSK ILK RF BEACON GECIKMESI ---
+// Sistem acildiktan sonra AFSK'nin kendini RF'ten "hazirim" diye bildiren ilk beacon
+// paketi bu sure dolmadan gonderilmez (bkz. afsk_modem.cpp handleBeacon()) - pil ile
+// calisirken OLED/Nextion guc anahtarlarinin kademeli acilisiyla (asagida) TX'in akim
+// cekisinin CAKISMAMASI icin. SADECE RF'i geciktirir - APRS-IS'e (internet) giden
+// beacon, WiFi/APRS-IS baglanti prosedurunun normal bir parcasi olarak bundan
+// BAGIMSIZ, sistem acilir acilmaz (baglanti kurulur kurulmaz) gider.
+#define AFSK_FIRST_BEACON_DELAY_MS  60000
 
-// LoRa paketi alindiginda RX LED'i (GPIO15) AFSK'tan ayirt edilebilmesi icin
-// tek uzun yanma yerine kisa kisa BLINK_COUNT kez yanip sondurur.
-#define LORA_RX_LED_BLINK_COUNT  3     // Kac kez yanip sonecegi
-#define LORA_RX_LED_BLINK_MS     80    // Her yanma/sonme fazinin suresi
+// --- DURUM LED'I (TX ve RX ayni fiziksel LED/pini paylasir, GPIO38) ---
+// TX: verici aktif oldugu surece TEK bir uzun yanma (mainTransmit/mainReceive HIGH/LOW).
+// RX (hem AFSK hem LoRa): RX_LED_BLINK_COUNT kez kisa kisa yanip soner - TX'in tek-uzun-
+// yanmasindan gozle ayirt edilebilsin diye (bkz. triggerRxLedBlink/serviceRxLedBlink).
+#define STATUS_LED_PIN        38
+#define RX_LED_BLINK_COUNT     2      // RX'te kac kez yanip sonecegi
+#define RX_LED_BLINK_MS        80     // Her yanma/sonme fazinin suresi
+
+// --- OLED GUC KONTROLU (SI2302 N-kanal MOSFET, dusuk-taraf anahtarlama) ---
+// Gate GPIO15'e bagli: HIGH = MOSFET iletimde = OLED GND hattina baglanir = OLED ACIK.
+// LOW = OLED'in gucu tamamen kesilir. setup() cold-boot'ta HER IKI ekran gucunu de
+// GUVENLI VARSAYILAN olarak KAPALI baslatir (floating gate riskini onlemek icin);
+// gercek ACMA islemi EEPROM'daki kayitli tercihe gore loadFromEEPROM() icinde,
+// Nextion'dan DISPLAY_POWER_STAGGER_MS kadar once yapilir (bkz. asagidaki not).
+// Web arayuzunden (Ayarlar->Sistem) acilip kapatilabilir, son durum EEPROM'da tutulur.
+#define OLED_POWER_PIN         15
+#define OLED_POWER_ON          HIGH
+#define OLED_POWER_OFF         LOW
+
+// --- NEXTION GUC KONTROLU (SI2302 N-kanal MOSFET, dusuk-taraf anahtarlama) ---
+// Gate GPIO17'ye bagli: HIGH = MOSFET iletimde = Nextion GND hattina baglanir = ACIK.
+// OLED ile ayni mantik (bkz. yukaridaki OLED_POWER_* notu).
+#define NEXTION_POWER_PIN      17
+#define NEXTION_POWER_ON       HIGH
+#define NEXTION_POWER_OFF      LOW
+
+// Pil ile calisirken OLED (GPIO15) ve Nextion (GPIO17) SI2302'lerinin AYNI ANDA devreye
+// girip ani akim cekislerinin ust uste binmesi ESP32-S3'u brownout'a dusurup restart
+// donguye sokabiliyordu. loadFromEEPROM() icinde OLED acildiktan DISPLAY_POWER_STAGGER_MS
+// sonra Nextion acilarak bu yuk cakismasi onlenir (bkz. eeprom_store.cpp).
+#define DISPLAY_POWER_STAGGER_MS  400
 
 
-// --- EKRAN SECIMI (Web arayuzunden ayarlanir) ---
+// --- EKRAN SECIMI (Web arayuzunden ayarlanir, karsilikli dislamali) ---
+// OLED ve Nextion ayni anda calisamaz: biri secilince digeri otomatik kapanir.
+// DISPLAY_NONE (0): Her iki ekran da pasif.
+// DISPLAY_OLED (1): Paylasilan OLED (Lora_display_ui.cpp / u8g2) aktif, Nextion pasif.
+// DISPLAY_NEXTION (2): Nextion (UART) aktif, OLED pasif.
+// Varsayilan DISPLAY_OLED - I2C hattinda OLED bulunursa otomatik calisir.
 #define DISPLAY_NONE     0
 #define DISPLAY_OLED     1
 #define DISPLAY_NEXTION  2
-#define DISPLAY_OLED_096 3
-
-// --- OLED EKRAN (1.3", I2C) ---
-#define OLED_SCL_PIN           3
-#define OLED_SDA_PIN           2
-#define OLED_UPDATE_MS       2000     // Ekranin ne siklikta yenilenecegi (I2C bus mesguliyetini azaltmak icin 2sn)
-#define OLED_PAGE_COUNT   4
-#define OLED_PAGE_MS   4000
+#define DISPLAY_OLED_096 3  // 0.96" SSD1306 (1 = 1.3" SH1106/SH1106G)
 
 // --- NEXTION EKRAN (UART - GPIO18=RX, GPIO21=TX) ---
 #define NEXTION_RX_PIN         18
@@ -57,11 +90,29 @@
 
 #define BIT_DELAY_US          833     // Microseconds for 1200 baud
 #define TXDELAY               50      // Number of 6.7ms delay cycles (send flags)
+
+// --- RX ORNEKLEME (DMA tabanli surekli ADC) ---
+// Eskiden 13.2kHz'lik donanim zamanlayici kesmesi (timerAlarm(...,75,...)) her ornek icin
+// modemTask'i uyandirip analogRead() cagiriyordu - CPU (WiFi/web gorevleriyle) gecikirse
+// ornekler kacip DOGRUSAL INTERPOLASYONLA tahmin ediliyordu (bkz. eski missedSampleCount/
+// maxMissedBurst mantigi). Artik ESP-IDF'in adc_continuous (DMA) surucusu kullaniliyor:
+// ornekler donanim tarafindan TAM bu hizda toplanip bir ring buffer'a yazilir, CPU ne kadar
+// gecikse de GERCEK ornek kaybolmaz (ring buffer tasmadigi surece). Hiz (13333 Hz = 1/75us)
+// DEGISTIRILMEMELI - modemTask'teki bit-senkron matematigi (bit_timer'in 11'lik donguleri,
+// ~1200 baud icin ~11.1 ornek/bit) bu hiza gore kalibre edilmistir.
+#define AFSK_ADC_SAMPLE_RATE_HZ 13333
+#define ADC_SAMPLE_RING_SIZE  512  // ~38ms paye (13333 Hz'de) - normal kosullarda hicbir zaman dolmaz
 #define MARK_FREQ             1200
 #define SPACE_FREQ            2200
 
 // --- YAZILIMSAL AGC ---
-#define AGC_DECAY_SHIFT        7           // Zarfin ne kadar yavas "sondugu" (buyuk = yavas sonum)
+// Telsiz squelch'i 0'da (surekli acik) calistirildigi icin modem HER ZAMAN bir arka plan
+// gurultusune maruz kalir (sessizlik yok). Bu kosulda zarfi YAVAS sondurmek (buyuk shift)
+// daha ISTIKRARLI bir taban/esik verir - hizli sonumde zarf her gurultu tepesine gore
+// ziplayip esigi de oynatir, bu da zayif paketlerin gurultuyle karismasina/kacirilmasina
+// yol acar. 7'den 8'e cikarildi (paket cozme basarisini artirmak icin); gerekirse 9'a
+// kadar denenebilir.
+#define AGC_DECAY_SHIFT        8           // Zarfin ne kadar yavas "sondugu" (buyuk = yavas sonum)
 #define AGC_MAX_THRESHOLD      250         // Guvenlik ust siniri
 
 // --- CANLI SINYAL SEVIYESI GOSTERGESI ---
@@ -92,6 +143,8 @@
 #define PKT_STATUS_ECHO      3  // CRC hatali, ama gecerli bir paketin hemen ardindan gelen "hayalet" kopya (ayni TX'in bozuk yankisi)
 #define PKT_STATUS_NOISE     4  // CRC hatali VE AX.25/APRS yapisina uymuyor (isPlausibleAx25=false) - crcErrorCount'a sayilmaz,
                                  // ama ham yakalamayi gormek/denetlemek isteyenler icin gecmise yine de eklenir
+#define PKT_STATUS_RECOVERED 5  // CRC hatali AMA yapisi (callsign/path/DTI) gecerli bir APRS cercevesine uyuyor (isPlausibleAx25=true) -
+                                 // ve bit-duzeltme de basarisiz oldu; yine de yerel gecmiste gosterilir, ASLA gate/digipeat edilmez
 
 // Bir paket dogru cozuldukten sonra bu sure icinde gelen CRC hatalari, ayni transmisyonun
 // bozuk "hayalet" ikinci kopyasi sayilir (senkron toleransinin paket kuyrugunda sahte flag yakalamasi).
@@ -129,6 +182,17 @@
 
 // --- EEPROM CONFIGURATION ---
 #define EEPROM_SIZE 1200
+
+// Tum sketch (AFSK + LoRa) icin TEK EEPROM.begin() cagrisinda kullanilan toplam boyut
+// (bkz. ana .ino setup()). AFSK 0x000-0x4AF (EEPROM_SIZE=1200) araligini kullanir, LoRa
+// kendi adreslerini LORA_EEPROM_BASE (0x4B0) ile kaydirip oradan itibaren kullanir - toplam
+// kullanilan en yuksek adres LORA_EEPROM_BASE + 0x222 = 0x6D2 (1746 bayt), bolluk payiyla
+// 2048'e yuvarlandi. BURADA tanimlanmasinin sebebi: hem ana .ino (EEPROM.begin icin) HEM
+// /reset_eeprom gibi "TUM EEPROM'u temizle" handler'larinin (Afsk_web_dashboard.cpp) AYNI
+// degeri gorebilmesi - eskiden sadece .ino'da tanimliydi, /reset_eeprom yanlislikla SADECE
+// EEPROM_SIZE (AFSK'nin kendi bolgesi) kadar temizleyip LoRa'nin ayarlarini (callsign, WiFi,
+// LoRa radio parametreleri vb.) "Tum ayarlar silindi" mesajina ragmen SESSIZCE KORUYORDU.
+#define COMBINED_EEPROM_SIZE 2048
 
 #define EEPROM_LEN_CALLSIGN       9
 #define EEPROM_LEN_LATI           9
@@ -228,10 +292,48 @@
 #define EEPROM_LEN_LORA_ENABLED  1
 #define EEPROM_ADDR_LORA_ENABLED (EEPROM_ADDR_AFSK_ENABLED + EEPROM_LEN_AFSK_ENABLED)
 
+// KORUMA: Lora_globals.h bu adresi Lora_globals.h'yi config.h'yle birlikte include
+// EDEMEDIGI icin (makro cakismasi) AFSK_LORA_ENABLED_EEPROM_ADDR olarak 0x46E'ye
+// ELLE KOPYALAMIS durumda. Yukaridaki zincirdeki herhangi bir alan (orn. EEPROM_ADDR_AP_PASS
+// veya oncesi) buyur/kucultulurse bu deger sessizce kayar ve Lora_globals.h yanlis
+// EEPROM baytini okur/yazar hale gelir (orn. "LoRa enable" anahtari calismaz olur).
+// Bu assert o kaymayi derleme zamaninda yakalar.
+static_assert(EEPROM_ADDR_LORA_ENABLED == 0x46E,
+              "EEPROM_ADDR_LORA_ENABLED kaydi! Lora_globals.h'deki AFSK_LORA_ENABLED_EEPROM_ADDR degerini de guncelleyin.");
+
+// --- PAYLASILAN OLED PANEL TIPI (1.3" SH1106 / 0.96" SSD1306) ---
+// Fiziksel OLED'i LoRa tarafi yonetiyor (bkz. Lora_display_ui.cpp: setupOled()), ama secim
+// AFSK'nin Ayarlar->Ekran sayfasindan yapiliyor - LORA_ENABLED ile ayni "AFSK'nin dashboard'u
+// LoRa'nin globals.h'sini hic include etmeden, ELLE ESLESTIRILMIS SABIT bir sayisal EEPROM
+// adresi uzerinden yazar/okur" mantigi (bkz. yukaridaki AFSK_LORA_ENABLED_EEPROM_ADDR notu).
+// BU DEGER Lora_globals.h'deki EEPROM_ADDR_OLED_TYPE (= LORA_EEPROM_BASE + 0x222 = 0x6D2)
+// ile SAYISAL OLARAK AYNI OLMALI - config.h buraya Lora_globals.h'yi include edemeyecegi
+// icin (EEPROM_SIZE/EEPROM_LEN_*/EEPROM_ADDR_* makro cakismasi kurali) deger elle kopyalandi.
+#define LORA_OLED_TYPE_EEPROM_ADDR 0x6D2
+#define LORA_OLED_TYPE_SH1106_13   0  // 1.3" 128x64, SH1106 kontrolcu (varsayilan)
+#define LORA_OLED_TYPE_SSD1306_096 1  // 0.96" 128x64, SSD1306 kontrolcu
+
+// --- APRS MESAJI ILE HAVA DURUMU KOMUTU (AFSK RF, ornegin ":MYCALL   :ANKARA CANKAYA HAVA") ---
+// Acik/kapali anahtari - varsayilan ACIK (0xFF/ilk kurulum = acik, sadece acikca 0 yazilmissa kapali).
+#define EEPROM_LEN_WEATHER_CMD_EN  1
+#define EEPROM_ADDR_WEATHER_CMD_EN (EEPROM_ADDR_LORA_ENABLED + EEPROM_LEN_LORA_ENABLED)
+
+// --- OLED GUC ANAHTARI (SI2302, GPIO15) ACIK/KAPALI DURUMU ---
+// Varsayilan ACIK (0xFF/ilk kurulum = acik, sadece acikca 0 yazilmissa kapali) -
+// digipeat_en/weather_cmd_enabled ile ayni "ilk kurulumda EEPROM 0xFF, != 0 kontrolu
+// ile ACIK sayilir" deseni (bkz. eeprom_store.cpp).
+#define EEPROM_LEN_OLED_POWER_EN   1
+#define EEPROM_ADDR_OLED_POWER_EN  (EEPROM_ADDR_WEATHER_CMD_EN + EEPROM_LEN_WEATHER_CMD_EN)
+
+// --- NEXTION GUC ANAHTARI (SI2302, GPIO17) ACIK/KAPALI DURUMU ---
+// Ayni "ilk kurulumda EEPROM 0xFF, != 0 kontrolu ile ACIK sayilir" deseni.
+#define EEPROM_LEN_NEXTION_POWER_EN  1
+#define EEPROM_ADDR_NEXTION_POWER_EN (EEPROM_ADDR_OLED_POWER_EN + EEPROM_LEN_OLED_POWER_EN)
+
 // Butun EEPROM alanlari zincirleme offsetlerle (bir onceki alanin adresi+uzunlugu) hesaplaniyor.
 // Ileride yeni bir alan eklenip toplam EEPROM_SIZE sinirini sessizce asmasini derleme zamaninda
-// yakalamak icin: son alanin (LORA_ENABLED) bittigi yer EEPROM_SIZE'i gecerse derleme HATA verir.
-static_assert(EEPROM_ADDR_LORA_ENABLED + EEPROM_LEN_LORA_ENABLED <= EEPROM_SIZE,
+// yakalamak icin: son alanin (NEXTION_POWER_EN) bittigi yer EEPROM_SIZE'i gecerse derleme HATA verir.
+static_assert(EEPROM_ADDR_NEXTION_POWER_EN + EEPROM_LEN_NEXTION_POWER_EN <= EEPROM_SIZE,
               "EEPROM alanlari EEPROM_SIZE sinirini asiyor - config.h'deki adres/uzunluk tanimlarini kontrol edin");
 
 #endif // CONFIG_H

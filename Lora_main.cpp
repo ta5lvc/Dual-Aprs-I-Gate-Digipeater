@@ -84,7 +84,9 @@ void loraSetup() {
   // TEK SEFER cagriliyor - burada tekrar cagirmiyoruz (bkz. ana .ino).
   //clearEEPROM_512();
 
-  setupOled();
+  if (display_type == DISPLAY_OLED || display_type == DISPLAY_OLED_096) {
+    setupOled();
+  }
 
   printSETTIGATEfromEEPROM();
 
@@ -145,6 +147,12 @@ void loraSetup() {
     Serial.println(F("[LoRa] Alt sistem PASIF (AFSK Sistem ayarlarindan kapatilmis) - SX1268 kurulmadi, WiFi/APRS-IS denenmeyecek."));
   }
 
+  // Acilis ekranini, LoRa'nin kendi APRS-IS baglanti denemesinin GERCEK sonucuyla
+  // guncelle (bkz. Lora_display_ui.cpp'deki detayli not) - lora_enabled=false veya
+  // Sadece Digipeat modunda (hic denenmedi) aprsClient.connected() zaten false doner.
+  // loraAprsVerified eklendi: sadece soket acik degil, login GERCEKTEN dogrulanmis olmali.
+  loraShowSplashConnectionResult(lora_enabled && aprsClient.connected() && loraAprsVerified);
+
   // Durum paneli: LoRa Pasif olsa da (veya WiFi baglantisi henuz kurulmamis olsa da)
   // rotalari kaydedip sunucuyu baslatiyoruz - boylece /lora sayfasindan LoRa'yi
   // tekrar "Aktif" yapabilirsin.
@@ -173,10 +181,30 @@ void loraSetup() {
   restartStartMillis = millis();
   lastStatusLog = millis();
 
-  Serial.printf("Bos heap: %u byte\n", ESP.getFreeHeap());
+  Serial.printf("Bos heap: %u byte | MaxAllocHeap: %u byte\n", ESP.getFreeHeap(), ESP.getMaxAllocHeap());
   Serial.print(F("Gonderme periyodu: "));
   Serial.print(igateTxMinute);
   Serial.println(F(" dakika"));
+  // ONEMLI: AFSK ve LoRa APRS-IS'e IKI AYRI TCP baglantisiyla (iki ayri callsign
+  // alanindan okunarak) login olur. Operator ayni fiziksel istasyon oldugu icin
+  // ikisine de AYNI cagri isaretini girebilir - aprsc gibi sunucular ayni
+  // callsign ile ikinci login'i reddedip/kicklediginden, bu durumda iki gate'ten
+  // biri surekli baglanti kopmasi yasar ("rastgele" gate kesintisi gibi gorunur).
+  // Burada sadece uyari basiyoruz (otomatik degistirmiyoruz - hangisinin dogru
+  // oldugunu bilemeyiz), operator Sistem/Ayarlar sayfasindan duzeltebilsin.
+  {
+    extern String aprs_callsign; // AFSK tarafi (ana .ino)
+    char loraCall[EEPROM_LEN_CALLSIGN + 1] = {0};
+    loraEepromReadStringSafe(EEPROM_ADDR_CALLSIGN, loraCall, EEPROM_LEN_CALLSIGN);
+    String loraCallStr = String(loraCall); loraCallStr.trim(); loraCallStr.toUpperCase();
+    String afskCallStr = aprs_callsign; afskCallStr.trim(); afskCallStr.toUpperCase();
+    if (loraCallStr.length() > 0 && afskCallStr.length() > 0 && loraCallStr == afskCallStr) {
+      Serial.println(F("[UYARI] AFSK ve LoRa APRS-IS callsign'lari AYNI! Sunucu ikinci"));
+      Serial.println(F("        baglantiyi reddedebilir/kickleyebilir. Lutfen LoRa'ya"));
+      Serial.println(F("        farkli bir SSID (orn. -10 yerine -9) verin."));
+    }
+  }
+
   Serial.println(F("loraSetup tamamlandi. loraTask basliyor..."));
 }
 
@@ -192,7 +220,13 @@ void loraLoop() {
 
   // FIX: networkSupervisor() zaten checkWiFiReconnect() + checkWiFiAndInternetAndAPRS()
   // çağırıyor. Sonraki satırlarda tekrar çağırmak gereksizdi (çift çağrı kaldırıldı).
-  if (igateEnabled) {
+  //
+  // AFSK tarafinda bir OTA yuklemesi surerken (ota_in_progress, bkz. globals.cpp notu)
+  // bu cagri atlanir: networkSupervisor() WiFi/APRS-IS reconnect denemeleri yapabilir,
+  // bu da hem Core0'da OTA'nin server.handleClient() cagrisiyla CPU rekabetine girer
+  // hem de OTA'nin kullandigi WiFi bant genisligini paylasir. Upload bitince (veya
+  // guvenlik zaman asiminda) normal calismaya otomatik doner.
+  if (igateEnabled && !ota_in_progress) {
     networkSupervisor();
   }
   // NOT (birlesik sketch): server.handleClient() burada ARTIK cagrilmiyor. Paylasilan
@@ -214,18 +248,50 @@ void loraLoop() {
     return;
   }
 
-  if (lora_enabled) {
+  // processLoRaPacket/handleIGateTx de OTA suresince atlanir (yukaridaki networkSupervisor
+  // notuyla ayni gerekce) - Core0'i gereksiz mesgul etmesin diye upload bitene kadar
+  // duraklatilir. NOT: Bu, OTA penceresinde (tipik birkac saniye-birkac dakika) gelen bir
+  // LoRa paketinin islenmesinin GECIKMESI anlamina gelir; RadioLib'in tek paketlik alis
+  // tamponu doluyken ikinci bir paket gelirse o paket atlanabilir - kabul edilebilir bir
+  // bedel, cunku OTA zaten nadir/kullanici gozetimli kisa bir islem.
+  if (lora_enabled && !ota_in_progress) {
     processLoRaPacket();
   }
-  if (igateEnabled) {
+  if (igateEnabled && !ota_in_progress) {
     handleIGateTx();
   }
 
   // AFSK'tan (Core1/modemTask) gelen "paket alindi" bildirimini burada (Core0/loraTask)
   // isle - paylasilan OLED'e (I2C) yalniz buradan dokunulur (bkz. afsk_modem.cpp'deki not).
-  if (afskRxDisplayPending) {
-    afskRxDisplayPending = false;
+  if (afskRxDisplayPending.load(std::memory_order_acquire)) {
     triggerRxPacketFlash("AFSK", String(afskRxDisplayBuf));
+    afskRxDisplayPending.store(false, std::memory_order_release);
+  }
+
+  // Web "Paket Alma PEAK Ayar" kartina tiklandi bildirimi - ayni tek-yazici/tek-okuyucu
+  // deseni (bkz. globals.cpp'deki afskPeakAdjustRequested tanimi).
+  if (afskPeakAdjustRequested.load(std::memory_order_acquire)) {
+    triggerPeakAdjustOverlay();
+    afskPeakAdjustRequested.store(false, std::memory_order_release);
+  }
+
+  // Web'den bir "yeniden baslat" komutu geldi bildirimi - ayni tek-yazici/tek-okuyucu
+  // deseni (bkz. globals.cpp'deki rebootDisplayRequested tanimi).
+  if (rebootDisplayRequested.load(std::memory_order_acquire)) {
+    loraShowRebootingScreen();
+    rebootDisplayRequested.store(false, std::memory_order_release);
+  }
+
+  // Web "LoRa Test Paketi Gonder" dugmesine tiklandi bildirimi (bkz. globals.cpp'deki
+  // loraTestTxRequested notu) - gercek sendMessage() cagrisi SADECE burada, loraTask
+  // baglaminda yapilir. OTA surerken (ota_in_progress) atlanir - upload bitince bir
+  // sonraki loop turunde islenir, loraTestTxBusy ise web tarafinda "hala islemde"
+  // olarak gosterilmeye devam eder (kuyruga girmis istek kaybolmaz, sadece gecikir).
+  if (!ota_in_progress && loraTestTxRequested.load(std::memory_order_acquire)) {
+    loraTestTxRequested.store(false, std::memory_order_release);
+    bool ok = lora_enabled && sendLoraTestPacket();
+    loraTestTxResult.store(ok ? (int8_t)1 : (int8_t)-1, std::memory_order_release);
+    loraTestTxBusy.store(false, std::memory_order_release);
   }
 
   // APRS-IS'den gelen satirlari oku ve isle. lora_enabled=false iken aprsClient
@@ -277,9 +343,11 @@ void loraLoop() {
 
   // --- OLED Dashboard Guncelleme (Saniyede 1 kere) ---
   static unsigned long lastOledUpdate = 0;
-  if (millis() - lastOledUpdate > 1000) {
-    lastOledUpdate = millis();
-    updateOledDashboard();
+  if (display_type == DISPLAY_OLED || display_type == DISPLAY_OLED_096) {
+    if (millis() - lastOledUpdate > 1000) {
+      lastOledUpdate = millis();
+      updateOledDashboard();
+    }
   }
 
   if (Serial.available()) {
@@ -292,11 +360,18 @@ void loraLoop() {
   if ((millis() - lastStatusLog) >= STATUS_LOG_INTERVAL) {
     lastStatusLog = millis();
     Serial.println(F("--- Durum Raporu ---"));
-    Serial.printf("WiFi: %s | Internet: %s | APRS-IS: %s | Heap: %u byte | Uptime: %s\n",
+    // MaxAllocHeap (en buyuk bitisik bos blok), getFreeHeap'e ek olarak loglanir: toplam
+    // bos RAM dusmeden de heap FRAGMENTE olabilir (String kullaniminin yaygin oldugu bir
+    // sketch'te haftalar/aylar suren kesintisiz calismada beklenen bir risk) - bu durumda
+    // getFreeHeap() hala "iyi" gorunurken buyuk bir bitisik blok ayirmayi gerektiren bir
+    // islem (orn. String birlestirme, WebServer istegi) crash'e yol acabilir. Iki deger
+    // arasindaki fark buyudukce fragmentasyon o kadar ciddidir.
+    Serial.printf("WiFi: %s | Internet: %s | APRS-IS: %s | Heap: %u byte | MaxAllocHeap: %u byte | Uptime: %s\n",
                   WiFi.status() == WL_CONNECTED ? "Bagli" : "Kopuk",
                   (WiFi.status() == WL_CONNECTED && aprsClient.connected()) ? "Var" : "Yok",
-                  aprsClient.connected() ? "Bagli" : "Kopuk",
+                  !aprsClient.connected() ? "Kopuk" : (loraAprsVerified ? "Bagli" : "Bagli (Dogrulanmadi!)"),
                   ESP.getFreeHeap(),
+                  ESP.getMaxAllocHeap(),
                   loraGetUptimeString().c_str());
   }
 
@@ -335,11 +410,14 @@ TaskHandle_t loraTaskHandle = NULL;
 
 void loraTask(void *pv) {
   (void)pv;
-  // initWatchdog() BURADA (loraTask'in kendi govdesinde) cagriliyor ki
-  // esp_task_wdt_add(NULL) loraTask'i izlemeye alsin - feedWatchdog()
-  // (esp_task_wdt_reset()) de asagida loraLoop() icinden AYNI gorev
-  // baglaminda cagriliyor. bkz. loraSetup() basindaki detayli not.
-  initWatchdog();
+  // TWDT sistemi artik ana .ino'nun setup()'inda (networkTask/modemTask/loraTask
+  // DAHA OLUSTURULMADAN ONCE) initWatchdogSystem() ile kuruluyor - bu yuzden
+  // burada SADECE loraTask kendini kaydediyor (esp_task_wdt_add(NULL) cagiran
+  // GOREV baglaminda calisir). feedWatchdog() (esp_task_wdt_reset()) asagida
+  // loraLoop() icinden AYNI gorev baglaminda cagriliyor. bkz. kararlilik
+  // denetimi notu: networkTask/modemTask de artik kendi govdelerinde ayni
+  // sekilde kayit oluyor (bkz. .ino networkTask / afsk_modem.cpp modemTask).
+  addThisTaskToWatchdog("loraTask");
   loraSetup(); // Core0'da - bkz. yukaridaki crash-duzeltme notu
   while (1) {
     loraLoop();

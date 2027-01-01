@@ -2,6 +2,13 @@
 #include <esp_arduino_version.h>
 #include "driver/ledc.h"
 #include <esp_task_wdt.h>
+#include <atomic>
+#include "eeprom_mutex.h"
+// RX ornekleme: ESP-IDF'in DMA tabanli surekli-ADC surucusu (bkz. initContinuousAdc()
+// tanimindaki detayli not) - eski analogRead()-in-ISR-notified-task yontemini degistirdi.
+#include "esp_adc/adc_continuous.h"
+#include "esp_adc/adc_cali.h"
+#include "esp_adc/adc_cali_scheme.h"
 
 // Bu dosyaya ozel yardimci fonksiyonlar - tanimlarindan once cagrildiklari icin
 // (orn. decode_ax25 -> ax25crcBit) ileri bildirim (forward declaration) gerekiyor.
@@ -15,7 +22,7 @@ void ax25sendFooter(void);
 // koprusu (bkz. globals.cpp'deki tanim/aciklama). Lora_globals.h'yi TAMAMEN include
 // etmiyoruz (EEPROM makro cakismasi kurali, bkz. ana .ino'daki not) - sadece bu iki
 // sembole gercek tanimlariyla (globals.cpp) linker seviyesinde baglanan dar bildirim.
-extern volatile bool afskRxDisplayPending;
+extern std::atomic<bool> afskRxDisplayPending;
 extern char afskRxDisplayBuf[220];
 
 // ============================================================
@@ -63,7 +70,6 @@ volatile uint8_t inaframe; // Core1 (modemTask) yazar, Core0 (handleTxQueue) oku
 uint8_t bittimes, bitqlen, popbits, byteval, cb_pos;
 uint8_t msg[PACKET_SIZE + 1];
 uint8_t test, bias_cnt, adc_bias;
-uint8_t last_rawadc = 128;
 uint8_t calc_crc = CHECK_CRC_BY_DEFAULT;
 uint8_t sync_err_cnt, bit_timer, thesebits;
 int8_t adc_delay[6];
@@ -135,9 +141,55 @@ bool isRecentCallEcho(const String& crcPreview) {
     return false;
 }
 
+// CRC hatali bir cerceveden kaynak (source) cagri isaretini cikarir (frame[7..13], AX.25
+// adres alani - process_ax25_frame'deki ayni mantik). CRC tutmadigi icin bu alan da bit
+// hatasi tasiyor olabilir - o yuzden "isNearOwnCallsign" ile SADECE bu amac icin kullanilir.
+String extractSrcCallFromBuffer(uint8_t* buffer, uint16_t len) {
+    if (len < 14) return "";
+    String src = "";
+    src.reserve(9);
+    for (int i = 7; i < 13; i++) {
+        char c = (buffer[i] >> 1) & 0x7F;
+        if (c != ' ') src += c;
+    }
+    int src_ssid = (buffer[13] >> 1) & 0x0F;
+    if (src_ssid > 0) src += "-" + String(src_ssid);
+    return src;
+}
+
+// Kendi TX'imizin (sidetone/yankı/uzak digipeater tekrari) CRC hatali donusunu tespit eder.
+// Tam string eslesmesi (src == aprs_callsign) yeterli DEGIL: CRC zaten tutmadigi icin cagri
+// isareti alaninin kendisinde de bit hatasi olabilir (orn. "TA5LVC-12" -> "TA5LNC-12", V->N tek
+// harf farki) - bu durumda tam esleme hicbir zaman gerceklesmez ve kendi paketimiz "CRC Hatali"/
+// "Kurtarildi" olarak gorunmeye devam eder. SSID TAM esmeli (o alan bagimsiz bir bayt, karismasi
+// farkli bir hata turudur), ama 6 haneli temel cagri isaretinde EN FAZLA 1 karakter farkina izin
+// verilir - bu, baska GERCEK bir istasyonu yanlislikla "ben" sanma riskini pratikte sifira yakin
+// tutarken (rastgele bir cagri isaretinin bizimkiyle 5/6 harfi ayni olmasi imkansiza yakin),
+// tek bitlik demodulasyon hatalarini yakalar.
+bool isNearOwnCallsign(const String& src) {
+    if (src.length() == 0 || aprs_callsign.length() == 0) return false;
+
+    String srcBase = src, srcSsid = "";
+    int srcDash = srcBase.indexOf('-');
+    if (srcDash > 0) { srcSsid = srcBase.substring(srcDash); srcBase = srcBase.substring(0, srcDash); }
+
+    String myBase = aprs_callsign, mySsid = "";
+    int myDash = myBase.indexOf('-');
+    if (myDash > 0) { mySsid = myBase.substring(myDash); myBase = myBase.substring(0, myDash); }
+
+    if (srcSsid != mySsid) return false;
+    if (srcBase.length() != myBase.length()) return false;
+
+    int diffs = 0;
+    for (size_t i = 0; i < srcBase.length(); i++) {
+        if (srcBase[i] != myBase[i]) diffs++;
+    }
+    return diffs <= 1;
+}
+
 // Kaydedilen slotun index'ini dondurur - cagiran taraf (process_ax25_frame) konum/pusula
 // bilgilerini bu index uzerinden ek olarak doldurabilir.
-uint8_t addToHistory(const String& tnc2_packet, uint8_t status, bool ai_saved = false) {
+uint8_t addToHistory(const String& tnc2_packet, uint8_t status, bool ai_saved = false, bool bit_fixed = false) {
     time_t now = time(nullptr);
     if (now > 1700000000) { // NTP senkronize olmus (2023'ten sonraki gercekci bir epoch)
         struct tm timeinfo;
@@ -158,28 +210,260 @@ uint8_t addToHistory(const String& tnc2_packet, uint8_t status, bool ai_saved = 
     rx_history[rx_history_index].data[sizeof(rx_history[rx_history_index].data) - 1] = '\0';
     rx_history[rx_history_index].status = status;
     rx_history[rx_history_index].digipeated = false; // Digipeat edilirse process_ax25_frame ayrica true yapar
+    rx_history[rx_history_index].noGateReason[0] = '\0'; // Gate edilmediyse process_ax25_frame ayrica doldurur
     rx_history[rx_history_index].hasPos = false; // Konum bilgisi cagiran tarafindan ayrica doldurulur
     rx_history[rx_history_index].callsign[0] = '\0';
     rx_history[rx_history_index].comment[0] = '\0';
     rx_history[rx_history_index].ai_saved = ai_saved;
+    rx_history[rx_history_index].bit_fixed = bit_fixed;
     uint8_t usedIndex = rx_history_index;
     rx_history_index = (rx_history_index + 1) % HISTORY_SIZE;
     if (rx_history_count < HISTORY_SIZE) rx_history_count++;
     return usedIndex;
 }
 
-// Hardware Timer ISR
-void IRAM_ATTR onModemTimer() {
-    BaseType_t xHigherPriorityTaskWoken = pdFALSE;
-    vTaskNotifyGiveFromISR(modemTaskHandle, &xHigherPriorityTaskWoken);
-    if (xHigherPriorityTaskWoken) portYIELD_FROM_ISR();
+// --- RX ORNEKLEME: DMA TABANLI SUREKLI ADC (bkz. config.h AFSK_ADC_SAMPLE_RATE_HZ notu) ---
+// Eski yontem: 13.2kHz donanim zamanlayici -> ISR -> modemTask'i uyandir -> analogRead().
+// Bu, HER TEK ORNEK icin CPU'nun aktif olarak ADC'yi okumasini gerektiriyordu; WiFi/web
+// gorevleri CPU'yu geciktirirse ornekler kacip dogrusal interpolasyonla tahmin ediliyordu
+// (missedSampleCount/maxMissedBurst). Yeni yontemde ornekler ESP-IDF'in adc_continuous
+// (DMA) surucusu tarafindan donanim hassasiyetiyle, CPU'nun hic karismasina gerek
+// kalmadan toplanir ve bu ring buffer'a yazilir - CPU ne kadar gecikse de GERCEK ornek
+// kaybolmaz (ring buffer 512 ornek ~38ms paye tasir, normal kosullarda dolmaz).
+static volatile uint16_t adcSampleRing[ADC_SAMPLE_RING_SIZE];
+static volatile uint16_t adcRingHead = 0; // ISR (DMA callback) yazar
+static volatile uint16_t adcRingTail = 0; // modemTask okur
+// Bu halka normal kosullarda dolmaz (~38ms pay), ama EEPROM.commit() gibi flash
+// yazimlari sirasinda HER IKI cekirdegin komut onbellegi kisa sureligine durur ve
+// modemTask tuketimi gecikebilir (bkz. kararlilik denetimi notu). rx_ring'deki
+// ringOverflowCount ile AYNI mantik: dolulukta sessizce en yeni ornek atlanir,
+// bu sayac olmadan bu kayip hic fark edilmezdi.
+volatile uint32_t adcRingOverflowCount = 0;
+static adc_continuous_handle_t afskAdcHandle = NULL;
+static adc_channel_t afskAdcChannel; // ISR'de hangi ornegin RX sesi oldugunu ayirt etmek icin
+
+// NOT: LoRa tarafindaki batarya voltaji okumasi (globals.cpp readBatteryVoltage(), pin:
+// Lora_globals.h VBAT_ADC_PIN=1) ile bu RX sesi (ADC_PIN=4) AYNI ADC_UNIT_1 donanimini
+// paylasiyordu. ESP-IDF'te adc_continuous (DMA/surekli mod) ile klasik analogRead/
+// analogReadMilliVolts (oneshot mod) AYNI ADC unitesini es zamanli kullanamaz - web
+// arayuzu her batarya durumu sorgusunda (JSON/AJAX) analogReadMilliVolts cagirdiginda
+// donanim kisa sureligine oneshot moda gecip DMA'nin o anki ornekleme akisini kesintiye
+// ugratiyor, bu da ozellikle web paneli acikken duzensiz paket kaybina/decode hatasina
+// yol aciyordu. Cozum: VBAT kanalini da AYNI adc_continuous pattern'ine (round-robin 2.
+// kanal olarak) ekleyip tek bir DMA surucusunden okumak - boylece hic çakışma kalmaz.
+// Lora_globals.h'yi TAMAMEN include ETMİYORUZ (EEPROM makro cakismasi kurali) - bu yuzden
+// pin numarasi burada SABIT olarak tekrarlaniyor; Lora_globals.h'deki VBAT_ADC_PIN
+// degistirilirse burasi da guncellenmelidir.
+#define AFSK_VBAT_ADC_PIN 1
+static adc_channel_t afskVbatAdcChannel;
+static bool afskVbatChannelValid = false;
+static volatile uint16_t afskVbatRaw12 = 0; // ISR yazar, getAfskVbatMilliVolts() (ana loop) okur
+static adc_cali_handle_t afskVbatCaliHandle = NULL;
+
+// DMA'nin bir "conv_frame"i (birden fazla ornek) hazir olunca cagirir (IRAM, ISR baglami).
+// ESP32-S3/S2/C3 vb. (orijinal ESP32 haric) adc_digi_output_data_t::type2 birligini kullanir -
+// bu proje SADECE ESP32-S3 hedefledigi icin dogrudan type2 kullaniliyor.
+static bool IRAM_ATTR afskAdcConvDoneCb(adc_continuous_handle_t handle, const adc_continuous_evt_data_t *edata, void *user_data) {
+    for (uint32_t k = 0; k < edata->size; k += SOC_ADC_DIGI_RESULT_BYTES) {
+        adc_digi_output_data_t *p = (adc_digi_output_data_t*)&edata->conv_frame_buffer[k];
+        if (afskVbatChannelValid && p->type2.channel == afskVbatAdcChannel) {
+            afskVbatRaw12 = p->type2.data; // dusuk hizda yeterli, filtresiz son deger
+            continue;
+        }
+        uint16_t nextHead = (adcRingHead + 1) % ADC_SAMPLE_RING_SIZE;
+        if (nextHead != adcRingTail) {
+            adcSampleRing[adcRingHead] = (uint16_t)p->type2.data;
+            adcRingHead = nextHead;
+        } else {
+            // Ring buffer dolu olsa bile (normal kosullarda olmaz - bkz. yukaridaki not)
+            // sessizce en yeni ornegi atlariz; modemTask zaten TX/test/mute pencerelerinde
+            // kuyruktaki eski ornekleri hizlica tuketip yetisecektir. Sayac olmadan bu
+            // kayip HIC fark edilmezdi (bkz. kararlilik denetimi bulgusu).
+            adcRingOverflowCount++;
+        }
+    }
+    BaseType_t mustYield = pdFALSE;
+    vTaskNotifyGiveFromISR(modemTaskHandle, &mustYield);
+    return (mustYield == pdTRUE);
 }
+
+// setup()'tan (afsk_enabled ise) BIR KEZ cagirilir - ADC_PIN'i (GPIO4, ADC1 kanali)
+// AFSK_ADC_SAMPLE_RATE_HZ hizinda surekli/DMA modunda okumaya baslar. Attenuation
+// (ADC_ATTEN_DB_11) eski analogSetPinAttenuation(ADC_PIN, ADC_11db) ile AYNI deger -
+// DC bias/trim-pot kalibrasyonunu bozmamak icin degistirilmemelidir.
+void initContinuousAdc() {
+    adc_unit_t unit;
+    esp_err_t err = adc_continuous_io_to_channel(ADC_PIN, &unit, &afskAdcChannel);
+    if (err != ESP_OK || unit != ADC_UNIT_1) {
+        Serial.println("[ADC] HATA: ADC_PIN gecerli bir ADC1 pini degil, RX ornekleme baslatilamadi!");
+        return;
+    }
+
+    // VBAT kanali AYNI ADC_UNIT_1'de mi tespit et - degilse (orn. farkli donanim revizyonu)
+    // sessizce atla, readBatteryVoltage() eski oneshot yontemine geri duser.
+    adc_unit_t vbatUnit;
+    afskVbatChannelValid = (adc_continuous_io_to_channel(AFSK_VBAT_ADC_PIN, &vbatUnit, &afskVbatAdcChannel) == ESP_OK)
+                           && (vbatUnit == ADC_UNIT_1);
+
+    adc_continuous_handle_cfg_t handleCfg = {};
+    handleCfg.max_store_buf_size = 1024;
+    handleCfg.conv_frame_size = 64;
+    err = adc_continuous_new_handle(&handleCfg, &afskAdcHandle);
+    if (err != ESP_OK) {
+        Serial.println("[ADC] adc_continuous_new_handle basarisiz, RX ornekleme baslatilamadi!");
+        return;
+    }
+
+    static adc_digi_pattern_config_t pattern[2];
+    pattern[0].atten = ADC_ATTEN_DB_11;
+    pattern[0].channel = afskAdcChannel;
+    pattern[0].unit = ADC_UNIT_1;
+    pattern[0].bit_width = ADC_BITWIDTH_12;
+    uint8_t patternCount = 1;
+    if (afskVbatChannelValid) {
+        pattern[1].atten = ADC_ATTEN_DB_11;
+        pattern[1].channel = afskVbatAdcChannel;
+        pattern[1].unit = ADC_UNIT_1;
+        pattern[1].bit_width = ADC_BITWIDTH_12;
+        patternCount = 2;
+    }
+
+    adc_continuous_config_t adcConfig = {};
+    adcConfig.pattern_num = patternCount;
+    adcConfig.adc_pattern = pattern;
+    // Round-robin pattern'de sample_freq_hz TUM kanallar arasinda paylasilir (ESP-IDF semantigi) -
+    // RX sesinin (AFSK kanali) gercek hizi AFSK_ADC_SAMPLE_RATE_HZ'de SABIT kalsin diye,
+    // VBAT kanali eklendiginde toplam hiz kanal sayisiyla carpiliyor (bit senkronu icin
+    // kritik olan AFSK ornekleme orani asla degismez).
+    adcConfig.sample_freq_hz = AFSK_ADC_SAMPLE_RATE_HZ * patternCount;
+    adcConfig.conv_mode = ADC_CONV_SINGLE_UNIT_1;
+    adcConfig.format = ADC_DIGI_OUTPUT_FORMAT_TYPE2;
+
+    err = adc_continuous_config(afskAdcHandle, &adcConfig);
+    if (err != ESP_OK) {
+        Serial.println("[ADC] adc_continuous_config basarisiz, RX ornekleme baslatilamadi!");
+        return;
+    }
+
+    if (afskVbatChannelValid && afskVbatCaliHandle == NULL) {
+        adc_cali_curve_fitting_config_t caliCfg = {};
+        caliCfg.unit_id = ADC_UNIT_1;
+        caliCfg.atten = ADC_ATTEN_DB_11;
+        caliCfg.bitwidth = ADC_BITWIDTH_12;
+        if (adc_cali_create_scheme_curve_fitting(&caliCfg, &afskVbatCaliHandle) != ESP_OK) {
+            afskVbatCaliHandle = NULL; // Kalibrasyon desteklenmiyorsa getAfskVbatMilliVolts() 0 doner, readBatteryVoltage() eski yonteme duser
+        }
+    }
+
+    adc_continuous_evt_cbs_t cbs = {};
+    cbs.on_conv_done = afskAdcConvDoneCb;
+    adc_continuous_register_event_callbacks(afskAdcHandle, &cbs, NULL);
+
+    err = adc_continuous_start(afskAdcHandle);
+    if (err != ESP_OK) {
+        Serial.println("[ADC] adc_continuous_start basarisiz, RX ornekleme baslatilamadi!");
+        return;
+    }
+
+    Serial.println("[ADC] Surekli (DMA) RX ornekleme baslatildi (" + String(AFSK_ADC_SAMPLE_RATE_HZ) + " Hz)" +
+                    (afskVbatChannelValid ? ", VBAT ayni surucuye eklendi." : "."));
+}
+
+// AFSK'nin DMA surucusune eklenen VBAT kanalindan en son okunan degeri mV olarak dondurur.
+// ADC continuous aktif degilse (AFSK pasif/henuz baslamadi) veya kalibrasyon kurulamadiysa
+// 0 doner - cagiran taraf (globals.cpp readBatteryVoltage()) bu durumda eski oneshot
+// analogReadMilliVolts() yontemine geri duser (o an ADC_UNIT_1 zaten bos oldugu icin cakisma riski yok).
+uint32_t getAfskVbatMilliVolts() {
+    if (afskAdcHandle == NULL || !afskVbatChannelValid || afskVbatCaliHandle == NULL) return 0;
+    int mv = 0;
+    if (adc_cali_raw_to_voltage(afskVbatCaliHandle, afskVbatRaw12, &mv) != ESP_OK) return 0;
+    return (uint32_t)mv;
+}
+
+// OTA yuklemesi gibi surelerde (eskiden timerStop(modem_timer)) ornegelemeyi durdurur -
+// bkz. Afsk_web_dashboard.cpp OTA upload handler'i. SADECE adc_continuous_stop() YETERSIZ
+// kaldi: OTA sirasinda flash'a yazma (Update.write) da DMA kullaniyor, "durdurulmus" ama
+// hala kayitli/tahsisli kalan ADC continuous handle'i bu DMA kaynagiyla cakisip yuklemeyi
+// yarida tikiyordu (TNC projesinde saha testinde gozlendi). Cozum: handle'i TAMAMEN
+// sokmek (deinit) - donanim/DMA kaynagi OTA suresince tamamen serbest kalir.
+//
+// KRITIK YARIS DUZELTMESI (2. deneme - modemTask'i askiya almak YETERSIZ cikti):
+// adc_continuous_start()/init() ORIJINAL OLARAK .ino'nun setup()'inda, yani Arduino'nun
+// ana gorevinde (daha sonra loop()'u da calistiran AYNI gorev) cagriliyor. ESP-IDF'in
+// ic ADC kilidi (adc_lock), kilidi OLUSTURAN goreve baglidir - BASKA bir gorevden
+// (networkTask, Core0) adc_continuous_stop()/deinit() cagrilirsa, kilidi "capraz
+// gorevden" serbest birakma denemesi "assert failed: xTaskPriorityDisinherit" ile
+// cokuyor (saha testinde /lora/update uzerinden addr2line ile adc_lock_release()
+// izine kadar DOGRULANDI - modemTask'i suspend etmek bu gorev-sahiplik uyumsuzlugunu
+// COZMEDI, cunku sorun modemTask ile degil, cagiran gorevin KENDISIYLE ilgili).
+// Cozum: gercek stop/deinit/init cagrilarini, kilidin asil sahibi olan gorevde
+// (Arduino'nun loop() gorevi, bkz. .ino loop()'taki serviceOtaAdcAction() cagrisi)
+// yaptiriyoruz - networkTask sadece bir bayrakla talep edip sonucu kisa sureli
+// polling ile bekliyor.
+static std::atomic<bool> otaAdcActionPending(false);
+static std::atomic<bool> otaAdcActionIsPause(false); // true=durdur, false=yeniden baslat
+static std::atomic<bool> otaAdcActionDone(false);
+
+void pauseContinuousAdc() {
+    if (modemTaskHandle != NULL) vTaskSuspend(modemTaskHandle); // ADC handle'ina es zamanli erisimi onle
+    otaAdcActionDone.store(false, std::memory_order_release);
+    otaAdcActionIsPause.store(true, std::memory_order_release);
+    otaAdcActionPending.store(true, std::memory_order_release);
+    uint32_t waited = 0;
+    while (!otaAdcActionDone.load(std::memory_order_acquire) && waited < 3000) {
+        delay(5);
+        waited += 5;
+    }
+}
+
+// OTA basarisiz olup normal calismaya donulurse ADC'yi SIFIRDAN yeniden kurar
+// (pauseContinuousAdc() handle'i tamamen soktugu icin sadece start() yetmez).
+void resumeContinuousAdc() {
+    otaAdcActionDone.store(false, std::memory_order_release);
+    otaAdcActionIsPause.store(false, std::memory_order_release);
+    otaAdcActionPending.store(true, std::memory_order_release);
+    uint32_t waited = 0;
+    while (!otaAdcActionDone.load(std::memory_order_acquire) && waited < 3000) {
+        delay(5);
+        waited += 5;
+    }
+    if (modemTaskHandle != NULL) vTaskResume(modemTaskHandle); // askidaydi (bkz. pauseContinuousAdc)
+}
+
+// loop() icinden HER turda cagrilmali (bkz. .ino loop()) - ADC durdur/baslat
+// islemini kilidin asil sahibi olan gorev baglaminda gercekten yapan kisim.
+void serviceOtaAdcAction() {
+    if (!otaAdcActionPending.load(std::memory_order_acquire)) return;
+    if (otaAdcActionIsPause.load(std::memory_order_acquire)) {
+        if (afskAdcHandle != NULL) {
+            adc_continuous_stop(afskAdcHandle);
+            adc_continuous_deinit(afskAdcHandle);
+            afskAdcHandle = NULL;
+        }
+    } else {
+        initContinuousAdc();
+    }
+    otaAdcActionPending.store(false, std::memory_order_release);
+    otaAdcActionDone.store(true, std::memory_order_release);
+}
+
+// DAR (narrow) extern: TWDT kayit/besleme fonksiyonlari globals.cpp'de tanimli
+// (Lora_globals.h'yi burada include EDEMEYIZ - ayni isimli farkli-degerli EEPROM
+// makrolari AFSK tarafiyla cakisir, bkz. dosya basindaki "narrow extern" notu).
+extern void addThisTaskToWatchdog(const char* taskName);
+extern void feedWatchdog();
 
 // Modem Task (Runs on Core 1)
 void modemTask(void *pvParameters) {
     bool current_frame_ai_saved = false;
+    addThisTaskToWatchdog("modemTask");
     while(1) {
-        uint32_t missed = ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+        // DMA'nin "conv_frame hazir" bildirimini bekle (bkz. afskAdcConvDoneCb). Gercek
+        // ornekler ring buffer'da bekliyor - bildirim sayisi onemli degil, asagidaki
+        // while dongusu ring buffer'daki TUM bekleyen ornekleri tuketir. 100ms zaman
+        // asimi ile beklenir ki veri gelmese bile TWDT periyodik olarak beslenebilsin.
+        feedWatchdog();
+        ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(100));
 
         // --- TX ISTEGI VARSA ONCELIKLE ONU ISLE ---
         // Gonderim (send_ax25_frame -> delay_and_tx_bit) artik BURADA, Core1'in kendi
@@ -187,76 +471,42 @@ void modemTask(void *pvParameters) {
         // calisiyor - onceden handleTxQueue() (Core0) icinden dogrudan cagriliyordu, bu da
         // WiFi surucusunun araya girmesiyle delay_and_tx_bit()'in mikrosaniye hassasiyetli
         // PWM guncellemesinde ara sira atlama/faz sicramasina (duzensiz decode sorununa) yol
-        // aciyordu. send_ax25_frame() birkaç saniyeye kadar surebilen bloklayici bir cagri -
-        // bu sure boyunca ISR bildirimleri (asagidaki ulTaskNotifyTake) birikir, gonderim
-        // bitip donguye geri donulduğunde tek seferde buyuk bir "missed" degeri olarak
-        // gelir; bu zaten asagidaki capping (max 50) ve rx_mute_until penceresi tarafindan
-        // guvenle yutulur - ekstra bir islem gerekmez.
+        // aciyordu.
         if (txRequestPending) {
+            Serial.printf("[TX] PTT aciliyor, %u bayt gonderiliyor\n", (unsigned int)txRequestLen);
             send_ax25_frame(txRequestFrame, txRequestLen);
             txRequestPending = false;
             continue;
         }
 
-        if (missed == 0) continue;
-        if (missed > maxMissedBurst) maxMissedBurst = missed; // Kirpilmadan once, gercek en kotu donma suresi
-        if (missed > 50) missed = 50; // Watchdog'u tetiklememek için sınırı koru
-        if (missed > 1) missedSampleCount += (missed - 1); // Gercek orneklem yerine interpole edilen ornek sayisi
+        // Ring buffer'daki TUM bekleyen ornekleri tuket. Eskiden burada "missed" sayimina
+        // dayali DOGRUSAL INTERPOLASYON vardi (CPU gecikince araya tahmini deger
+        // uretiliyordu) - artik GEREK YOK: her ornek DMA tarafindan donanim hassasiyetiyle
+        // gercekten toplandi, CPU ne kadar gecikse de GERCEK veri kaybolmadi (ring buffer
+        // tasmadigi surece - bkz. ADC_SAMPLE_RING_SIZE notu).
+        while (adcRingTail != adcRingHead) {
+            uint16_t raw12 = adcSampleRing[adcRingTail];
+            adcRingTail = (adcRingTail + 1) % ADC_SAMPLE_RING_SIZE;
 
-        // --- TX ESNASINDA RX'İ DURDUR (MÜKEMMEL TX İÇİN) ---
-        // Gönderme (TX) yaparken sinyal okumaya ve ağır DSP matematiğine gerek yoktur.
-        // Bu adımı atlamak, Core 1 işlemcisinin %100 gücünü ses üretmeye ayırmasını sağlar.
-        if (transmit) {
-            last_rawadc = 128; // Filtre dengesini ortaya sabitle
-            continue;
-        }
+            // --- TX ESNASINDA RX'İ DURDUR (MÜKEMMEL TX İÇİN) ---
+            // Gönderme (TX) yaparken sinyal okumaya ve ağır DSP matematiğine gerek yoktur.
+            if (transmit) continue;
 
-        // --- TEST MODU: RF ALIMINI (DECODE) DURDUR ---
-        // Seviye/temizlik testi yaparken gercek trafik decode edilmesin, DCD/CRC sayaclari
-        // test paketleriyle kirlenmesin. Test modu kapanir kapanmaz alim otomatik devam eder.
-        if (test_mode_en) {
-            last_rawadc = 128;
-            continue;
-        }
+            // --- TEST MODU: RF ALIMINI (DECODE) DURDUR ---
+            // Seviye/temizlik testi yaparken gercek trafik decode edilmesin, DCD/CRC sayaclari
+            // test paketleriyle kirlenmesin. Test modu kapanir kapanmaz alim otomatik devam eder.
+            if (test_mode_en) continue;
 
-        // --- TX SONRASI SAGIRLIK PENCERESI ---
-        // PTT birakildiginda telsizin ses hattinda kisa bir sonumlenme/settling kuyrugu kalabilir
-        // (sidetone, ramp-down). Bu kalinti sesi decoder hemen "yeni paket" sanip bozuk (CRC hatali)
-        // olarak loglamasin diye, TX bitiminden sonra kisa bir sure decode devre disi tutulur.
-        if (millis() < rx_mute_until) {
-            last_rawadc = 128;
-            continue;
-        }
+            // --- TX SONRASI SAGIRLIK PENCERESI ---
+            // PTT birakildiginda telsizin ses hattinda kisa bir sonumlenme/settling kuyrugu
+            // kalabilir (sidetone, ramp-down). Bu kalinti sesi decoder hemen "yeni paket"
+            // sanip bozuk (CRC hatali) olarak loglamasin diye, TX bitiminden sonra kisa bir
+            // sure decode devre disi tutulur.
+            if (millis() < rx_mute_until) continue;
 
-        // Sesi bir kere oku
-        uint8_t current_adc = analogRead(ADC_PIN) >> 4;
-
-        // ADC Lockup (Donma) Koruması
-        static uint8_t last_locked_adc = 0;
-        static uint32_t flatline_count = 0;
-        if (current_adc == last_locked_adc) {
-            flatline_count++;
-            if (flatline_count > 10000) { // ~750ms boyunca ADC hiç titremediyse donmuştur!
-                analogReadResolution(12); // ADC'yi resetle
-#if ESP_ARDUINO_VERSION < ESP_ARDUINO_VERSION_VAL(3, 0, 0)
-                adcAttachPin(ADC_PIN);    // Pini tekrar bağla (Sadece eski sürümlerde)
-#endif
-                flatline_count = 0;
-            }
-        } else {
-            flatline_count = 0;
-            last_locked_adc = current_adc;
-        }
-
-        // Doğrusal İnterpolasyon (Linear Interpolation)
-        // Eğer WiFi görevi geciktirdiyse, arada kaçan sesleri yumuşak bir çizgiyle tamamla.
-        // Bu sayede ses dalgasında keskin kırılmalar olmaz ve decoder sağırlaşmaz.
-        float step = (float)((int16_t)current_adc - (int16_t)last_rawadc) / missed;
-        float interpolated = last_rawadc;
-
-        for (uint32_t m = 0; m < missed; m++) {
-            interpolated += step;
-            rawadc = (uint8_t)interpolated;
+            // Eski analogRead()>>4 (12-bit -> 8-bit) olcekleme ile AYNI - rx_threshold/AGC/
+            // DC-bias kalibrasyonunu bozmamak icin degistirilmemelidir.
+            rawadc = (uint8_t)(raw12 >> 4);
 
             // Clipping Detektörü: Sinyal min/max sınırlara (0 veya 255) vuruyorsa ses çok açıktır
             if (rawadc <= 5 || rawadc >= 250) {
@@ -316,7 +566,8 @@ void modemTask(void *pvParameters) {
     mult_cb[cb_pos] = tap;
     mult_sum += mult_cb[cb_pos];
 
-    // --- AI Adaptive Noise Floor Tracking ---
+    // --- AI Adaptive Noise Floor Tracking (artik SADECE web dashboard'daki tanisal
+    // gostergeler icin hesaplaniyor - asagidaki Schmitt Trigger karari BUNU kullanmiyor) ---
     int16_t abs_mult = (mult_sum < 0) ? -mult_sum : mult_sum;
     if (!inaframe) {
         // Kanal bostayken (idle) arka plan gurultusunu (noise floor) yavasca ogrenir.
@@ -325,21 +576,12 @@ void modemTask(void *pvParameters) {
         ai_noise_floor_sum = ai_noise_floor_sum - (ai_noise_floor_sum >> 10) + abs_mult;
         ai_noise_floor = (uint16_t)(ai_noise_floor_sum >> 10);
     }
-
-    // --- Yazilimsal AGC: sinyal zarfini guncelle ve dinamik esigi hesapla ---
     if (abs_mult > signal_envelope) {
         signal_envelope = abs_mult;                              // Ani yukselis: hemen yakala
     } else {
         signal_envelope -= (signal_envelope >> AGC_DECAY_SHIFT) + 1; // Yavas sonum (leaky peak)
         if (signal_envelope < 0) signal_envelope = 0;
     }
-    
-    // AI Dynamic Threshold: rx_threshold artik sabit bir alt limit degil,
-    // ogrenilen gurultu zemininin (ai_noise_floor) uzerine eklenen bir hassasiyet (margin) degeridir.
-    int16_t ai_base_threshold = ai_noise_floor + rx_threshold;
-    int16_t dynamic_threshold = (int16_t)(((int32_t)signal_envelope * agc_ratio) / 100);
-    if (dynamic_threshold < ai_base_threshold) dynamic_threshold = ai_base_threshold; // Dinamik taban
-    if (dynamic_threshold > AGC_MAX_THRESHOLD) dynamic_threshold = AGC_MAX_THRESHOLD;
 
     // AI Adaptive PLL (Sync Tolerance): Sinyal-Gurultu Oranina (SNR) gore PLL toleransini esnet/daralt.
     // Eger sinyal cok gucluyse (gurultunun 4 katisindan fazla), kati davran ve parazitleri hizlica ele.
@@ -350,11 +592,20 @@ void modemTask(void *pvParameters) {
         ai_adaptive_sync_errs = max_sync_errs + 2; // Gevsek (Tolerate noise)
     }
 
-    // Schmitt Trigger: esik artik AGC ve AI Noise Floor tarafindan dinamik hesaplaniyor
+    // SABIT ESIK (Schmitt Trigger): kullanicinin referans aldigi orijinal KI4MCW/N1VG
+    // Arduino TNC koduyla birebir ayni mantik - AGC/ogrenilen gurultu tabani tabanli
+    // dinamik esik KALDIRILDI. Ham/filtresiz discriminator sesinde (De-emphasis'siz DSUB
+    // ciktisi gibi) dinamik esik, sessiz anlardaki kalinti gurultuyu "taban" sanip
+    // yukseliyor ve zayif/orta seviye gercek paketleri atlatiyordu - referans koddaki
+    // sabit deger (orijinali 100) boyle bir yanlis-ogrenme riski tasimiyor. rx_threshold
+    // artik "gurultu tabaninin uzerine eklenen margin" degil, KORELATORUN (mult_sum)
+    // DOGRUDAN KARSILASTIRILDIGI SABIT DEGERDIR - web arayuzunden ayarlanabilir (1-100),
+    // referans kodun sabit degerine denk gelmesi icin varsayilani 100'e cekildi (bkz.
+    // eeprom_store.cpp).
     if (current_symbol == AX25_SPACE) {
-        if (mult_sum <= -dynamic_threshold) current_symbol = AX25_MARK;
+        if (mult_sum <= -rx_threshold) current_symbol = AX25_MARK;
     } else {
-        if (mult_sum >= dynamic_threshold) current_symbol = AX25_SPACE;
+        if (mult_sum >= rx_threshold) current_symbol = AX25_SPACE;
     }
 
     if (++since_last_chg > 250) since_last_chg = 250; // ust sinir carrier_loss_samples'in max degeriyle (250) uyumlu
@@ -501,8 +752,9 @@ void modemTask(void *pvParameters) {
                         rx_ring[rx_ring_head].len = msg_pos;
                         rx_ring[rx_ring_head].ai_saved = current_frame_ai_saved;
                         rx_ring_head = next_head; // Atomik index ilerlet
+                    } else {
+                        ringOverflowCount++; // Buffer doluydu, paket sessizce degil artik izlenebilir sekilde düşürüldü
                     }
-                    // Buffer doluysa paket düşürülür (5 slot ile pratikte olmaz)
                 }
                 msg_pos = 0;
                 sync_err_cnt = 0;
@@ -528,8 +780,7 @@ void modemTask(void *pvParameters) {
         bitq = (bitq >> popbits);
         bitqlen -= popbits;
     }
-    } // End of interpolation loop
-    last_rawadc = current_adc;
+    } // End of ring buffer tuketme dongusu
     } // End of while(1)
 } // End of modemTask
 
@@ -598,7 +849,20 @@ void handleTxQueue() {
 
     // Eğer paket çözülüyorsa (rx) bekle - inaframe volatile olduğu için Core1'den
     // güncel değeri doğrudan okumak güvenlidir ve digitalRead(DCD_PIN)'den daha tutarlıdır.
-    if (inaframe) return;
+    if (inaframe) {
+        // Tanilama: kuyrukta paket varken kanal surekli mesgul gorunuyorsa seri logda belli olsun.
+        static uint32_t lastBusyLog = 0;
+        if (millis() - lastBusyLog >= 5000) {
+            for (int i = 0; i < TX_QUEUE_MAX; i++) {
+                if (txQueue[i].active) {
+                    lastBusyLog = millis();
+                    Serial.println("[TX QUEUE] Kanal mesgul (inaframe=1), gonderim bekliyor.");
+                    break;
+                }
+            }
+        }
+        return;
+    }
 
     // Onceki TX istegi Core1'de (modemTask) henuz islenip bitirilmedi - ustune yazma
     if (txRequestPending) return;
@@ -665,8 +929,23 @@ void handleIsGateQueue() {
     // turlarda (saniyede onlarca kez cagrildigi icin pratikte gecikme onemsiz) gonderilmeye devam eder.
     for (int i = 0; i < IS_GATE_QUEUE_MAX; i++) {
         if (!isGateQueue[i].active) continue;
-        espClient.print(isGateQueue[i].packet);
-        espClient.print("\r\n");
+        // DONUS DEGERI KONTROLU: espClient.connected() yari-olu (half-open) bir TCP soketi
+        // yakalayamayabilir (karsi taraf sessizce kapatmis olabilir, lokal soket hala
+        // "bagli" sanabilir). print() gercekte 0 bayt yazdiysa yazim basarisizdir - LoRa
+        // tarafindaki aprsClient.println()>0 kontroluyle AYNI mantik. Eskiden burada donus
+        // degeri HIC kontrol edilmiyordu: paket kuyruktan HER ZAMAN silinip "gonderildi"
+        // sayiliyordu, yari-olu baglantida sessizce kaybolup UI'da "Gate Edildi" gorunen
+        // ama asla APRS-IS'e ulasmayan paketlere yol aciyordu.
+        size_t w1 = espClient.print(isGateQueue[i].packet);
+        size_t w2 = espClient.print("\r\n");
+        if (w1 == 0 && w2 == 0) {
+            // Yazim basarisiz - soket cökmüş olabilir. Paketi kuyrukta BIRAK, bir sonraki
+            // turda (baglanti kendini toparladiysa) tekrar denensin. IS_GATE_MAX_AGE_MS
+            // (30sn) dolana kadar denemeler devam eder, sonra yukaridaki "eskimis kayit"
+            // temizligi onu zaten atar - sonsuz tekrar riski yok.
+            Serial.println("[IS TX] Yazim basarisiz (soket cökmüş olabilir), tekrar denenecek: " + String(isGateQueue[i].packet));
+            break;
+        }
         Serial.println("[IS TX] (kuyruktan) " + String(isGateQueue[i].packet));
         isGateQueue[i].active = false;
         break;
@@ -713,6 +992,141 @@ void setTone(uint16_t freq) {
         // Real-Time DDS: (freq * 65536 * 256) / 1000000 simplifies to (freq * 16777216ULL) / 1000000ULL
         phase_inc_per_us_scaled = (uint32_t)((freq * 16777216ULL) / 1000000ULL);
     }
+}
+
+// AX.25 FCS (CRC-CCITT, bit-ters) hesaplar - ax25sendByte/ax25crcBit'teki PAYLASILAN global
+// `crc` degiskenini KULLANMAZ (kasitli): trySingleBitCrcFix asagida bu fonksiyonu binlerce kez
+// art arda cagirabilir ve bu sirada modemTask (Core1, daha yuksek onceliğe sahip) araya girip
+// TX yapmaya baslarsa ax25sendByte de ayni paylasilan `crc` degiskenini degistirir - iki thread
+// ayni degiskene yazarsa hesaplama bozulur. Tamamen yerel/bagimsiz bir degisken kullanarak bu
+// yaris durumunu (race condition) baştan imkansiz kiliyoruz.
+static uint16_t calcAx25CrcLocal(uint8_t* buffer, uint16_t len) {
+    uint16_t c = 0xFFFF;
+    for (uint16_t x = 0; x < len; x++) {
+        uint8_t crcbyte = buffer[x];
+        for (uint8_t y = 0; y < 8; y++) {
+            uint16_t xor_int = c ^ (crcbyte & 0x01);
+            c >>= 1;
+            if (xor_int & 0x0001) c ^= 0x8408;
+            crcbyte >>= 1;
+        }
+    }
+    return c;
+}
+
+// TEK-BIT HATA DUZELTME: CRC (FCS) 16-bit oldugu icin, bir cercevede SADECE 1 bit yanlissa,
+// o biti bulup duzeltmek matematiksel olarak neredeyse her zaman mumkundur - cercevedeki her
+// bit sirayla ters cevrilip CRC yeniden hesaplanir, hangi bit CRC'yi tutturuyorsa GERCEK hata
+// odur (rastgele bir bitin "yanlislikla" CRC'yi tutturma ihtimali ~1/65536, ayrica onceden
+// isPlausibleAx25 ile yapisal olarak dogrulanmis bir cerceve uzerinde calisildigi icin yanlis
+// pozitif riski pratikte ihmal edilebilir). Basarili olursa buffer YERINDE duzeltilmis halde
+// birakilir ve fonksiyon true doner - cagiran taraf artik bu paketi CRC'si GERCEKTEN tutan,
+// tam gecerli bir paket gibi isleyebilir (gate/digipeat dahil).
+// Performans: len*8 bit denemesi * O(len) CRC hesaplama = O(len^2). Gercek APRS paketleri
+// (~20-100 bayt) icin bu <1ms surer, PACKET_SIZE ust siniriyla bile ESP32'de ~1ms altinda
+// kalir - bu fonksiyon sadece CRC zaten hatali VE yapisal olarak gecerli (nadir) durumda,
+// loop() gorevinde (modemTask ile ayni oncelik yarisinda degil) cagrildigi icin modem
+// zamanlamasini etkilemez.
+bool trySingleBitCrcFix(uint8_t* buffer, uint16_t len) {
+    if (len < MIN_PACKET_LEN) return false;
+    for (uint32_t bitpos = 0; bitpos < (uint32_t)len * 8; bitpos++) {
+        uint16_t bytepos = (uint16_t)(bitpos >> 3);
+        uint8_t bitmask = (uint8_t)(1 << (bitpos & 7));
+        buffer[bytepos] ^= bitmask; // bu biti dene (ters cevir)
+        uint16_t c = calcAx25CrcLocal(buffer, len - 2);
+        if (buffer[len - 2] == (uint8_t)(lowByte(c) ^ 0xFF) && buffer[len - 1] == (uint8_t)(highByte(c) ^ 0xFF)) {
+            return true; // Bulundu! buffer duzeltilmis halde birakiliyor.
+        }
+        buffer[bytepos] ^= bitmask; // eslesmedi, geri al ve bir sonraki biti dene
+    }
+    return false;
+}
+
+// Adres alanlarini (hedef+kaynak+path) atlayip payload'in (control+PID'den SONRAKI, yani
+// APRS veri tipi tanimlayicisi ve sonrasi - konum/yorum metni) buffer icindeki baslangic
+// indeksini dondurur. Cagiran taraf (isPlausibleAx25 zaten gecerli oldugunu dogruladigi icin)
+// bu ayrismanin basarili olacagini varsayabilir; yine de savunmaci olarak -1 (basarisizlik)
+// dondurebilir.
+int findPayloadStart(uint8_t* buffer, uint16_t len) {
+    if (len < 16) return -1;
+    int idx = 14;
+    bool end_of_addr = (buffer[13] & 0x01);
+    int hops = 0;
+    while (!end_of_addr && hops < 8) {
+        if (idx + 7 > len - 2) return -1;
+        end_of_addr = (buffer[idx + 6] & 0x01);
+        idx += 7;
+        hops++;
+    }
+    if (!end_of_addr) return -1;
+    if (idx + 2 > len - 2) return -1;
+    return idx + 2; // control (0x03) + PID (0xF0) sonrasi = payload basi
+}
+
+// IKI-BIT HATA DUZELTME (SADECE PAYLOAD/YORUM BOLGESINDE): trySingleBitCrcFix tek bitlik
+// hatalari cozer, ama bazen (orn. zayif sinyalde) ayni transmisyonda 2 bit birden bozulabilir.
+// Adres/cagri isareti/path alanlarina ASLA dokunmuyoruz (kritik alanlara "belki dogrudur" diye
+// tahminen mudahale etmek yanlis istasyon/rota bilgisini APRS-IS'e yaymak gibi ciddi bir riske
+// yol acar) - arama SADECE payload (APRS veri tipi tanimlayicisi + konum/yorum metni) baytlarinda
+// yapilir. Bu sayede:
+//   1) Arama uzayi kuculur (payload genelde cerceve nin yarisindan azdir) -> 2-bit brute-force
+//      (O(payload_bit_count^2) * O(len) CRC hesabi) pratik surede tamamlanir.
+//   2) Adres/path alanlari HICBIR ZAMAN tahmini olarak degistirilmez - yanlis cagri isareti/rota
+//      APRS-IS'e asla gitmez, en kotu ihtimalle yorum metninin bir kismi degisir (dusuk risk).
+// Basarili olursa buffer YERINDE duzeltilir ve true doner.
+bool tryDoubleBitCrcFixInPayload(uint8_t* buffer, uint16_t len) {
+    int payloadStart = findPayloadStart(buffer, len);
+    if (payloadStart < 0 || payloadStart >= len - 2) return false;
+
+    uint32_t bitStart = (uint32_t)payloadStart * 8;
+    uint32_t bitEnd = (uint32_t)(len - 2) * 8; // CRC baytlarina (len-2, len-1) dokunulmaz
+    if (bitEnd <= bitStart) return false;
+    uint32_t bitCount = bitEnd - bitStart;
+
+    // Guvenlik/performans siniri: cok uzun bir payload'da (orn. uzun bulten metni) C(n,2)
+    // kombinasyonu pratik olmayan surelere cikabilir. Eskiden 200 bit (25 bayt) idi - saha
+    // testinde bunun gercek 2-bit hatalarini kacirdigi tespit edildi (orn. 41. baytta bir
+    // hata, 25 baytlik sinirin disinda kalip hic aranmadan atlanıyordu). 600 bit (75 bayt),
+    // tipik APRS yorum metinlerinin (ve en uzun kayitli bulten metni EEPROM_LEN_BLN_TEXT-1
+    // = 89 karakter degil, gerceklestirilen TX'te 67 karaktere kirpilir) tamamini kapsar.
+    // Bu deger loop() (Core1, modemTask ile ayni oncelik yarisinda DEGIL, dusuk oncelikli)
+    // icinde, sadece CRC zaten hatali paketlerde calisir - en kotu durumda (600 bit, ~150 bin
+    // kombinasyon) bile ESP32'de tipik olarak birkaç yuz milisaniyeyi gecmez.
+    if (bitCount > 600) bitCount = 600;
+    uint32_t limitedEnd = bitStart + bitCount;
+
+    // Ek guvenlik agi: yukaridaki 600 bitlik sinir SADECE arama GENISLIGINI sinirlar, ama ic
+    // dongudeki calcAx25CrcLocal(buffer, len-2) cagrisinin suresi TUM CERCEVE uzunluguyla
+    // (len) olceklenir - uzun path'li (8 hop) + uzun yorumlu bir paket icin C(600,2)~180000
+    // kombinasyon * ~140 bayt CRC hesabi saniyenin uzerine cikabilir. Bu sure boyunca loop()
+    // (ring buffer tuketicisi) bloke kalir ve tam da RF trafiginin yogun oldugu anda gelen
+    // yeni paketler ring buffer'da (5 slot) birikip tasabilir (ringOverflowCount). Kombinasyon
+    // sayisindan BAGIMSIZ bir zaman butcesi ekleyerek en kotu durumu sinirliyoruz - arama 50ms'yi
+    // gecerse birakilir, paket normal KURTARMA akisina (yerel gecmis, gate/digipeat YOK) duser.
+    uint32_t searchStartMs = millis();
+    const uint32_t MAX_SEARCH_MS = 50;
+
+    for (uint32_t b1 = bitStart; b1 < limitedEnd; b1++) {
+        uint16_t byte1 = (uint16_t)(b1 >> 3);
+        uint8_t mask1 = (uint8_t)(1 << (b1 & 7));
+        buffer[byte1] ^= mask1;
+        for (uint32_t b2 = b1 + 1; b2 < limitedEnd; b2++) {
+            if ((b2 & 0xFF) == 0 && (millis() - searchStartMs) > MAX_SEARCH_MS) {
+                buffer[byte1] ^= mask1; // b1'i geri al ve vazgec
+                return false;
+            }
+            uint16_t byte2 = (uint16_t)(b2 >> 3);
+            uint8_t mask2 = (uint8_t)(1 << (b2 & 7));
+            buffer[byte2] ^= mask2;
+            uint16_t c = calcAx25CrcLocal(buffer, len - 2);
+            if (buffer[len - 2] == (uint8_t)(lowByte(c) ^ 0xFF) && buffer[len - 1] == (uint8_t)(highByte(c) ^ 0xFF)) {
+                return true; // Bulundu! buffer duzeltilmis halde birakiliyor.
+            }
+            buffer[byte2] ^= mask2; // geri al
+        }
+        buffer[byte1] ^= mask1; // geri al
+    }
+    return false;
 }
 
 // CRC kontrolunden ONCE cagrilir: yakalanan ham veri gercekten bir AX.25/APRS cercevesinin
@@ -764,7 +1178,7 @@ bool isPlausibleAx25(uint8_t* buffer, uint16_t len) {
     return false;
 }
 
-void process_ax25_frame(uint8_t* frame, uint16_t len, bool ai_saved) {
+void process_ax25_frame(uint8_t* frame, uint16_t len, bool ai_saved, bool crc_failed, bool bit_fixed) {
     if (len < 16) return; // Minimum AX.25 header
 
     // Decode Destination
@@ -886,6 +1300,23 @@ void process_ax25_frame(uint8_t* frame, uint16_t len, bool ai_saved) {
         return;
     }
 
+    // --- APRS MESAJI ILE HAVA DURUMU KOMUTU (RF) ---
+    // SADECE crc_failed==false (CRC gercekten tuttu VEYA bit-duzeltmeyle dogrulandi) iken
+    // islenir - "kurtarilan" (CRC dogrulanamamis) paketlerin adresi/metni guvenilir degildir,
+    // yanlis cagriya cevap gitmesini veya bozuk sorgu string'inin disariya (Open-Meteo'ya)
+    // gonderilmesini onlemek icin. Burada SADECE ayristirip kuyruga alinir (non-blocking) -
+    // gercek HTTP cagrisi Core0/networkTask'ta (handleWeatherQueue) yapilir (bkz. Afsk_globals.h).
+    if (weather_cmd_enabled && !crc_failed && payload.length() >= 11 && payload.charAt(0) == ':') {
+        String addressee = payload.substring(1, 10);
+        addressee.trim();
+        addressee.toUpperCase();
+        String myCall = aprs_callsign;
+        myCall.toUpperCase();
+        if (addressee == myCall && payload.charAt(10) == ':') {
+            tryQueueWeatherCommand(src, payload.substring(11));
+        }
+    }
+
     // --- 1. iGate logic (Forward to APRS-IS) ---
     // "+" operatoru zincirleme her adimda gecici String ayirir; onun yerine reserve()
     // ile tek seferde yer ayirip += ile ekleyerek gereksiz heap ayirmalarini onluyoruz.
@@ -904,7 +1335,7 @@ void process_ax25_frame(uint8_t* frame, uint16_t len, bool ai_saved) {
     full_packet += tnc2;
     full_packet += ':';
     full_packet += payload;
-    Serial.println("[RX] " + full_packet);
+    Serial.println((crc_failed ? "[RX-KURTARILDI] " : "[RX] ") + full_packet);
     rxCount++;
 
     // Paylasilan OLED'e (Core0/loraTask) bildirim: burada (Core1/modemTask, gercek-zamanli
@@ -912,7 +1343,9 @@ void process_ax25_frame(uint8_t* frame, uint16_t len, bool ai_saved) {
     // bayragi kaldiriyoruz, gercek cizim loraLoop() icinde (Core0) yapilir.
     strncpy(afskRxDisplayBuf, full_packet.c_str(), sizeof(afskRxDisplayBuf) - 1);
     afskRxDisplayBuf[sizeof(afskRxDisplayBuf) - 1] = '\0';
-    afskRxDisplayPending = true;
+    // release: yukaridaki buffer yazisi, Core0'in asagidaki acquire ile bayragi
+    // true gordugu anda KESIN olarak gorunur olur (bkz. globals.cpp'deki not).
+    afskRxDisplayPending.store(true, std::memory_order_release);
 
     // Kara liste kontrolu: buradaki cagri isaretlerinden gelen paketler ne gate ne digipeat edilir.
     bool isBlacklistedSrc = isBlacklisted(src);
@@ -922,13 +1355,22 @@ void process_ax25_frame(uint8_t* frame, uint16_t len, bool ai_saved) {
     }
 
     bool was_gated = false;
-    bool igate_en = (op_mode == 0 || op_mode == 2) && !isBlacklistedSrc;
+    // Gate edilmediyse dashboard'da gosterilecek kisa teshis notu - "" kalirsa (crc_failed
+    // disinda) normal PKT_STATUS_LOCAL/GATED aciklamasi yeterlidir.
+    const char* noGateReason = "";
+    // CRC dogrulanamamis (kurtarilmis) paketler APRS-IS'e ASLA gate edilmez: icerigi
+    // (ozellikle payload/konum) matematiksel olarak dogrulanmamistir, paylasilan agi
+    // yanlis/bozuk veriyle kirletmemek icin sadece yerel RF gecmisinde gosterilir.
+    bool igate_en = !crc_failed && (op_mode == 0 || op_mode == 2) && !isBlacklistedSrc;
     // Path'te zaten "TCPIP" veya bir q-construct (",qAR", ",qAO" vb.) varsa bu paket
     // daha once internete (APRS-IS) girmis demektir - bazi hatali yapilandirilmis
     // cross-gate/digipeaterlar internetten aldiklarini tekrar RF'ye basiyor. Bu paketi
     // tekrar gate etmek "gate loop" olusturur, standart iGate kurali bunu engeller.
     bool already_gated = (tnc2.indexOf("TCPIP") != -1) || (tnc2.indexOf(",qA") != -1);
-    if (igate_en && !already_gated && tnc2.indexOf("TCPXX") == -1 && tnc2.indexOf("NOGATE") == -1 && tnc2.indexOf("RFONLY") == -1) {
+    bool has_tcpxx = tnc2.indexOf("TCPXX") != -1;
+    bool has_nogate = tnc2.indexOf("NOGATE") != -1;
+    bool has_rfonly = tnc2.indexOf("RFONLY") != -1;
+    if (igate_en && !already_gated && !has_tcpxx && !has_nogate && !has_rfonly) {
         // APRS-IS Kuralı: iGate pakete manuel olarak qAR eklemez! Sunucu (aprs2.net) giriş yapan kullanıcı adına göre bunu otomatik ekler.
         String igate_packet = full_packet; // Sadece duyulan ham TNC2 paketini yolla
         // process_ax25_frame Core1'de (loop() -> decode_ax25 zincirinden) calisir, oysa espClient
@@ -938,17 +1380,47 @@ void process_ax25_frame(uint8_t* frame, uint16_t len, bool ai_saved) {
         // riski (kararsizlik) tasiyordu. Baglanti acikken de kapaliyken de HER ZAMAN kuyruga
         // alinip gercek gonderim (handleIsGateQueue) tek cekirdekte (Core0) yapiliyor.
         was_gated = enqueue_is_packet(igate_packet); // Kuyruk gercekten doluysa gated sayilmaz
+        if (!was_gated) noGateReason = "IS Kuyrugu Doluydu";
+    } else if (!crc_failed) {
+        // igate_en zaten false VEYA yukaridaki loop-onleme isaretlerinden biri var - hangisi
+        // oldugunu asama asama (en ozgule en genele) ayirt edip tek bir kisa neden yaz.
+        if (isBlacklistedSrc) noGateReason = "Kara Listede";
+        else if (op_mode == 1) noGateReason = "Mod: Sadece Digipeater";
+        else if (has_nogate) noGateReason = "Kaynak NOGATE Istedi";
+        else if (has_rfonly) noGateReason = "Kaynak RFONLY Istedi";
+        else if (has_tcpxx) noGateReason = "TCPXX (Gecersiz Giris)";
+        else if (already_gated) noGateReason = "Zaten Gate Edilmis (qA/TCPIP)";
     }
 
     // Paket geçmişine kaydet (Web Dashboard için)
     addRecentCall(src); // Son 30sn icinde duyulan cagri isaretlerine ekle (uzak digipeater yankı filtresi icin)
-    uint8_t histIdx = addToHistory(full_packet, was_gated ? PKT_STATUS_GATED : PKT_STATUS_LOCAL, ai_saved);
+    uint8_t histIdx = addToHistory(full_packet, crc_failed ? PKT_STATUS_RECOVERED : (was_gated ? PKT_STATUS_GATED : PKT_STATUS_LOCAL), ai_saved, bit_fixed);
+    strncpy(rx_history[histIdx].noGateReason, noGateReason, sizeof(rx_history[histIdx].noGateReason) - 1);
+    rx_history[histIdx].noGateReason[sizeof(rx_history[histIdx].noGateReason) - 1] = '\0';
+
+    // KURTARMA (crc_failed=true) yoluyla buraya gelindiyse: bu paket aslinda dogrulanamamis
+    // (CRC tutmuyor) bir kayittir - bir sonraki gelen GECERLI paket ayni kaynak cagriyi
+    // iceriyorsa bu, TXDELAY on-hazirligi sirasinda yakalanan bozuk bir on-kopya olabilir.
+    // "ON-YANKI DUZELTMESI" (decode_ax25 basindaki lastCrcErrorHistValid kontrolu) bu
+    // bilgiyi kullanip statuyu geriye donuk PKT_STATUS_ECHO'ya cevirir (bkz. yukarida).
+    if (crc_failed) {
+        lastCrcErrorTime = millis();
+        lastCrcErrorPreview = full_packet;
+        lastCrcErrorHistIdx = histIdx;
+        lastCrcErrorHistValid = true;
+    }
 
     // Pusula ekrani icin: konum, cagri isareti ve yorum metnini ayrica sakla
     strncpy(rx_history[histIdx].callsign, src.c_str(), sizeof(rx_history[histIdx].callsign) - 1);
     rx_history[histIdx].callsign[sizeof(rx_history[histIdx].callsign) - 1] = '\0';
     float posLat, posLon; char posTable, posCode;
-    bool hasPos = parseAprsPosition(payload, posLat, posLon, posTable, posCode);
+    // Mic-E paketlerde (DTI ' veya `) enlem AX.25 HEDEF adres alaninda kodludur - bu alanin
+    // TAM 6 karakteri (yukaridaki "dest" degiskeninden FARKLI olarak BOSLUK FILTRELENMEDEN)
+    // ayrica hazirlanir (bkz. parseAprsPosition/parseMicEPosition, gps_aprs_math.cpp). Diger
+    // formatlar bu parametreyi kullanmaz, hesaplamak her paket icin ihmal edilebilir maliyetli.
+    String destField6 = "";
+    for (int i = 0; i < 6; i++) destField6 += (char)((frame[i] >> 1) & 0x7F);
+    bool hasPos = parseAprsPosition(payload, destField6, posLat, posLon, posTable, posCode);
     rx_history[histIdx].hasPos = hasPos;
     String cmt = hasPos ? extractAprsComment(payload) : payload;
     if (hasPos) {
@@ -961,7 +1433,9 @@ void process_ax25_frame(uint8_t* frame, uint16_t len, bool ai_saved) {
     rx_history[histIdx].comment[sizeof(rx_history[histIdx].comment) - 1] = '\0';
 
     // --- 2. Digipeater logic (Transmit via RF) ---
-    if (digipeat_en && needs_digipeat && !isBlacklistedSrc) {
+    // CRC dogrulanamamis (kurtarilmis) paketler RF'ye tekrar basilmaz (digipeat edilmez):
+    // icerigi dogrulanmamis veriyi baska istasyonlara/aga yaymamak icin.
+    if (!crc_failed && digipeat_en && needs_digipeat && !isBlacklistedSrc) {
         int ssid = (frame[digipeat_addr_idx + 6] >> 1) & 0x0F;
         bool is_wide = false;
         String call_str = "";
@@ -1007,15 +1481,20 @@ void decode_ax25(uint8_t* buffer, uint16_t len, bool ai_saved) {
     // savunmaci bir kontrol.
     if (len < MIN_PACKET_LEN) return;
     if (calc_crc) {
-        crc = 0xFFFF;
-        for (uint16_t x = 0; x < (len - 2); x++) {
-            uint8_t crcbyte = buffer[x];
-            for (char y = 0; y < 8; y++) {
-                ax25crcBit(crcbyte & 0x01);
-                crcbyte >>= 1;
-            }
-        }
-        if (buffer[len - 2] != (lowByte(crc) ^ 0xFF) || buffer[len - 1] != (highByte(crc) ^ 0xFF)) {
+        // YARIS DURUMU DUZELTMESI: eskiden burada paylasilan global `crc` degiskeni +
+        // ax25crcBit() kullanilirdi - ama bu AYNI degisken/fonksiyon TX tarafinda da
+        // kullaniliyor (ax25sendHeader/ax25sendByte, bkz. asagisi) ve TX artik modemTask
+        // icinde (Core1, oncelik 10) calisiyor, bu decode_ax25 ise loop() icinden (Core1,
+        // dusuk oncelik) cagriliyor. Aralarinda herhangi bir kritik bolge/kilit YOKTU, ve
+        // modemTask (yuksek oncelik) ayni cekirdekte loop()'u HER AN (ADC DMA bildirimiyle
+        // ~5ms'de bir uyanip txRequestPending gorunce) kesebilir - tam da asagidaki dongu
+        // paylasilan `crc`'yi bit-bit hesaplarken bir TX baslarsa, crc=0xFFFF ile sifirlanip
+        // TX boyunca (yuzlerce ms - saniyeler) surekli degistirilir, loop() geri doner donmez
+        // yarim kalan hesaplama anlamsiz hale gelir ve GERCEKTEN dogru demodule edilmis bir
+        // paket "CRC Hatali" sayilir. calcAx25CrcLocal (trySingleBitCrcFix icin zaten ayni
+        // gerekceyle eklenmisti) tamamen yerel/bagimsiz oldugu icin bu yarisi imkansiz kilar.
+        uint16_t localCrc = calcAx25CrcLocal(buffer, len - 2);
+        if (buffer[len - 2] != (lowByte(localCrc) ^ 0xFF) || buffer[len - 1] != (highByte(localCrc) ^ 0xFF)) {
             // Gürültü/format filtresi: yakalanan veri hedef+kaynak çağrı işareti, dijipiter path'i,
             // control/PID alanları ve APRS veri tipi tanımlayıcısı dahil gerçek bir AX.25/APRS
             // çerçevesinin yapısına uymuyorsa, bu kesinlikle telsizden gelen beyaz gürültü ya da
@@ -1025,6 +1504,44 @@ void decode_ax25(uint8_t* buffer, uint16_t len, bool ai_saved) {
             // olarak eklenir - digipeat/gate karari hicbir zaman bu asamaya kadar gelmez zaten,
             // bu sadece gorsel/tanisal bir kayittir.
             bool isNoise = !isPlausibleAx25(buffer, len);
+
+            // TEK-BIT DUZELTME: yapisal olarak gecerli (isNoise=false) bir cerceve icin, CRC'nin
+            // kendisini kullanarak hangi TEK bitin ters dondugunu bulmayi dene (bkz.
+            // trySingleBitCrcFix tanimindaki aciklama). Basarili olursa bu paket artik CRC'si
+            // GERCEKTEN tutan, matematiksel olarak dogrulanmis bir paket haline gelir - normal
+            // basarili-decode yoluna gonderilir, echo/gurultu siniflandirmasina hic girmez.
+            if (!isNoise && trySingleBitCrcFix(buffer, len)) {
+                Serial.printf("[RX-BIT-DUZELTILDI] Tek bit hatasi CRC ile bulunup duzeltildi (%d byte)\n", len);
+#if defined(ESP_ARDUINO_VERSION_MAJOR) && ESP_ARDUINO_VERSION_MAJOR >= 2
+                SAFE_NEOPIXEL_WRITE(0, 32, 0); // Yeşil (Green) - artik tam gecerli sayilir
+                led_turn_off_time = millis() + 200;
+                led_is_on = true;
+#endif
+                triggerRxLedBlink();
+                lastGoodDecodeTime = millis();
+                if (ai_saved) ai_saved_count++;
+                process_ax25_frame(buffer, len - 2, ai_saved, false, true); // crc_failed=false: artik dogrulandi
+                return;
+            }
+
+            // IKI-BIT DUZELTME (SADECE YORUM/PAYLOAD BOLGESI): tek bit yetmediyse, adres/cagri
+            // isareti/path alanlarina HIC DOKUNMADAN sadece payload (konum/yorum metni) icinde
+            // 2 bitlik hata aranir (bkz. tryDoubleBitCrcFixInPayload). Boylece cagri isareti/rota
+            // asla tahminen degistirilmez - CRC dogrulamasi hala TUM cerceveyi (adres dahil)
+            // kapsiyor, sadece ARAMA alani daraltiliyor. Basarili olursa yine tam gecerli sayilir.
+            if (!isNoise && tryDoubleBitCrcFixInPayload(buffer, len)) {
+                Serial.printf("[RX-BIT-DUZELTILDI] Iki bit hatasi (yorum bolgesinde) CRC ile bulunup duzeltildi (%d byte)\n", len);
+#if defined(ESP_ARDUINO_VERSION_MAJOR) && ESP_ARDUINO_VERSION_MAJOR >= 2
+                SAFE_NEOPIXEL_WRITE(0, 32, 0);
+                led_turn_off_time = millis() + 200;
+                led_is_on = true;
+#endif
+                triggerRxLedBlink();
+                lastGoodDecodeTime = millis();
+                if (ai_saved) ai_saved_count++;
+                process_ax25_frame(buffer, len - 2, ai_saved, false, true);
+                return;
+            }
 
             // Az once (ECHO_SUPPRESS_MS icinde) gecerli bir paket cozulduyse VEYA az once
             // KENDIMIZ TX yaptiysak (lastTxEndTime), bu CRC hatasi buyuk ihtimalle ayni
@@ -1047,10 +1564,24 @@ void decode_ax25(uint8_t* buffer, uint16_t len, bool ai_saved) {
             if (dashIdx > 0) baseCall = baseCall.substring(0, dashIdx);
             bool isOwnCall = (baseCall.length() > 2 && crcPreview.indexOf(baseCall) != -1);
             bool isRecentEcho = isRecentCallEcho(crcPreview);
+            // CRC'nin kendisi tutmadigi icin kaynak cagri isareti alaninda da bit hatasi
+            // olabilir (orn. "TA5LVC-12" -> "TA5LNC-12") - bu durumda yukaridaki tam metin
+            // arama (isOwnCall) hicbir zaman eslesmez. Bulanik (<=1 karakter farkli) kontrol
+            // bunu yakalar (bkz. isNearOwnCallsign tanimi).
+            bool isNearOwnEcho = isNearOwnCallsign(extractSrcCallFromBuffer(buffer, len));
 
-            bool isEcho = !isNoise && (isOwnCall || isRecentEcho ||
-                                        (millis() - lastGoodDecodeTime) < ECHO_SUPPRESS_MS ||
-                                        (millis() - lastTxEndTime) < ECHO_SUPPRESS_MS);
+            // Cagri isareti eslesmesiyle DOGRULANMIS yanki (kesin) - kendi cagrimizi veya
+            // yakin zamanda duydugumuz bir cagriyi iceriyor. Bu SAYILMAZ (crcErrorCount'a
+            // hic girmez), cunku gercekten ayni transmisyonun on-kopyasi oldugu belli.
+            bool isCallMatchedEcho = isOwnCall || isNearOwnEcho || isRecentEcho;
+            // SADECE zaman penceresine dayali "muhtemel yanki" (cagri eslesmesi YOK) - bu
+            // farkli bir istasyondan gelen GERCEK bir CRC hatasi da olabilir, bu yuzden
+            // artik crcErrorCount'a normal sekilde SAYILIYOR (istatistigi maskelemesin diye);
+            // sadece ayri bir tanisal sayacla (timingOnlyEchoCount) ve gecmiste farkli bir
+            // etiketle izleniyor, boylece gercek RF sorunlari "yanki" ile gizlenmiyor.
+            bool isTimingOnlyEcho = !isCallMatchedEcho &&
+                                     ((millis() - lastGoodDecodeTime) < ECHO_SUPPRESS_MS ||
+                                      (millis() - lastTxEndTime) < ECHO_SUPPRESS_MS);
 
             if (!isNoise) {
 #if defined(ESP_ARDUINO_VERSION_MAJOR) && ESP_ARDUINO_VERSION_MAJOR >= 2
@@ -1058,23 +1589,33 @@ void decode_ax25(uint8_t* buffer, uint16_t len, bool ai_saved) {
                 led_turn_off_time = millis() + 200;
                 led_is_on = true;
 #endif
-                if (!isEcho) crcErrorCount++;
+                if (!isCallMatchedEcho) crcErrorCount++; // Zaman-bazli "muhtemel yanki" de gercek hata sayilir
+                if (isTimingOnlyEcho) timingOnlyEchoCount++;
             }
+
+            // KURTARMA: CRC tutmuyor (ve bit-duzeltme de basarisiz oldu) ama yapisi (callsign/
+            // path/DTI) gercek bir APRS cercevesine uyuyor ve bu KESIN bir yanki degil (zaman-
+            // bazli "muhtemel yanki" bile olsa - onu zaten yukarida gercek hata saydik, ayni
+            // tutarlilikla burada da kurtarma deneriz). Normalde tamamen atilacak bu paketi
+            // yine de tam islenmis (konum/yorum/callsign cikarilmis) halde yerel gecmiste ve
+            // haritada gosteririz - process_ax25_frame icinde crc_failed=true oldugu icin
+            // APRS-IS'e ASLA gate edilmez, RF'ye ASLA digipeat edilmez (icerik dogrulanmamis,
+            // sadece yerel gorunurluk).
+            if (!isNoise && !isCallMatchedEcho) {
+                Serial.printf("[RX-KURTARILDI] CRC hatali ama yapisi gecerli (%d byte), yine de isleniyor\n", len);
+                process_ax25_frame(buffer, len - 2, ai_saved, true, false);
+                return;
+            }
+
             Serial.printf("[RX] %s (%d byte) - Paket duyuldu ama icerik bozuk\n",
-                          isNoise ? "Gurultu/Format Disi" : (isEcho ? "Hayalet Yanki" : "CRC Hatasi"), len);
+                          isNoise ? "Gurultu/Format Disi" : "Hayalet Yanki", len);
 
             // Gurultu/format disi paketler web arayuzunu kirletmesin diye gecmise eklenmez;
-            // sadece Serial debug loguna yazilir. Gecerli yapili CRC hatalari ve
-            // yanki kayitlari yine web'de gorunsun diye eklenmeye devam eder.
+            // sadece Serial debug loguna yazilir. Kesin yanki kayitlari yine web'de gorunsun
+            // diye eklenmeye devam eder (gercek CRC hatalari artik yukarida KURTARMA'ya gidiyor).
             if (!isNoise) {
-                String prefix = isEcho ? "[YANKI] " : "[CRC HATA] ";
-                uint8_t crcHistIdx = addToHistory(prefix + crcPreview, isEcho ? PKT_STATUS_ECHO : PKT_STATUS_CRC_ERROR);
-                if (!isEcho) {
-                    lastCrcErrorTime = millis();
-                    lastCrcErrorPreview = prefix + crcPreview;
-                    lastCrcErrorHistIdx = crcHistIdx;
-                    lastCrcErrorHistValid = true;
-                }
+                String prefix = "[YANKI] ";
+                addToHistory(prefix + crcPreview, PKT_STATUS_ECHO);
             }
             return;
         }
@@ -1086,10 +1627,8 @@ void decode_ax25(uint8_t* buffer, uint16_t len, bool ai_saved) {
     led_is_on = true;
 #endif
 
-    // GPIO15 RX LED: gecerli (CRC dogru) paket alindiginda (tam parlaklik)
-    rx_led_off_time = millis() + RX_LED_ON_MS;
-    rx_led_is_on = true;
-    digitalWrite(RX_LED_PIN, HIGH);
+    // GPIO38 paylasimli RX LED: gecerli (CRC dogru) paket alindiginda kisa-kisa yanip soner
+    triggerRxLedBlink();
     lastGoodDecodeTime = millis(); // Yanki bastirma penceresi icin referans zaman
     
     if (ai_saved) ai_saved_count++;
@@ -1102,7 +1641,7 @@ void mainTransmit(void) {
     transmit = 1;
     phase_accumulator = 0;    // Faz birikimini sıfırla (Temiz sinyal başlangıcı)
     digitalWrite(PTT_PIN, HIGH);
-    digitalWrite(TX_LED_PIN, HIGH); // GPIO17 TX LED: verici aktif
+    digitalWrite(STATUS_LED_PIN, HIGH); // GPIO38 paylasimli LED: verici aktif (tek uzun yanma)
     delay(100);               // PTT aktif olana kadar telsizin 100ms beklemesi (TX ramping)
     setTone(MARK_FREQ);
     next_bit_time = micros(); // Başlangıç zamanını kaydet
@@ -1114,7 +1653,7 @@ void mainReceive(void) {
     transmit = 0;
     setTone(0);
     digitalWrite(PTT_PIN, LOW);
-    digitalWrite(TX_LED_PIN, LOW); // GPIO17 TX LED: verici pasif
+    digitalWrite(STATUS_LED_PIN, LOW); // GPIO38 paylasimli LED: verici pasif
     rx_mute_until = millis() + RX_MUTE_AFTER_TX_MS; // Telsizin sonumlenmesine zaman tani
     lastTxEndTime = millis(); // Yanki tespiti icin: bu TX'in hemen ardindan gelen CRC hatalari kendi kuyrugumuz olabilir
 }
@@ -1274,6 +1813,10 @@ void send_rf_beacon(String payload) {
 
             String hop = path.substring(start, comma);
             hop.trim();
+            if (hop.length() == 0) { // Sondaki/art arda virgulden kalan bos hop'u adres sanma
+                start = comma + 1;
+                continue;
+            }
 
             int hop_dash = hop.indexOf('-');
             int hop_ssid = 0;
@@ -1285,14 +1828,14 @@ void send_rf_beacon(String payload) {
             if (len + 7 > sizeof(frame)) break; // Path frame'i tasiramiyor - kalan hop'lar atlanir
             for (int i = 0; i < 6; i++) frame[len++] = hop[i] << 1;
 
-            uint8_t addr_byte = (hop_ssid << 1) | 0x60;
-            if (comma == path.length()) {
-                addr_byte |= 0x01; // End of address bit for the last hop
-            }
-            frame[len++] = addr_byte;
+            frame[len++] = (hop_ssid << 1) | 0x60;
 
             start = comma + 1;
         }
+        // Adres sonu biti, gercekten yazilan SON adrese konur. Eskiden "son hop" metindeki
+        // konuma gore belirleniyordu: path "WIDE1-1,WIDE2-1," gibi virgulle bitince bu bit
+        // hic konmuyor, cerceve gecersiz oluyordu (op_mode 0/2'de ",NOGATE" eki bunu gizliyordu).
+        frame[len - 1] |= 0x01;
     }
 
     // Control & PID
@@ -1350,9 +1893,15 @@ void sendTelemetryPacket() {
 
     if (++telemetry_seq > 999) telemetry_seq = 1;
 
-    // Analog kanallar (0-255)
-    uint8_t v1 = (uint8_t)(rxCount      & 0xFF); // RxPackets
-    uint8_t v2 = (uint8_t)(txCount      & 0xFF); // TxPackets
+    // Analog kanallar (0-255): APRS telemetri formati her kanal icin TEK BAYT (0-255)
+    // tasir, bu protokol siniri degistirilemez. "& 0xFF" ile MASKELEMEK yerine constrain()
+    // ile DOYURUYORUZ (saturate) - rxCount/txCount 256'yi her astiginda (orn. 256, 512, 300...)
+    // maskeleme gercek sayiyi "sarip" kucuk/sifir gibi YANLIS bir deger gosteriyordu (bu
+    // yuzden RX telemetrisi 0 gorunuyordu). constrain() ile 0-255 arasi HER ZAMAN gercek
+    // sayiyi birebir yansitir, 255'in uzerinde ise (255+ paket) sabit 255'te kalir - bu,
+    // yanlislikla dusuk/sifir gormekten kat kat daha dogru bir temsildir.
+    uint8_t v1 = (uint8_t)constrain(rxCount, (uint32_t)0, (uint32_t)255); // RxPackets
+    uint8_t v2 = (uint8_t)constrain(txCount, (uint32_t)0, (uint32_t)255); // TxPackets
     uint8_t v3 = 0;                              // RxDrop (Always 0)
     // RSSI: -200..+55 dBm → ham = RSSI + 200 → 0..255 (bağlı değilse 0)
     uint8_t v4 = (WiFi.status() == WL_CONNECTED)
@@ -1551,9 +2100,11 @@ void checkIncomingAprsMessage(String line) {
             if (newWifi.length() > 0) {
                 wifi_ssid = newWifi;
                 wifi_pass = newPass;
+                eepromLock(); // web dashboard'un es zamanli kaydiyla yarisa girmesin (bkz. eeprom_mutex.h)
                 eepromWriteStringSafe(EEPROM_ADDR_WIFI1, wifi_ssid.c_str(), EEPROM_LEN_WIFI1);
                 eepromWriteStringSafe(EEPROM_ADDR_PASS1, wifi_pass.c_str(), EEPROM_LEN_PASS1);
-                EEPROM.commit();
+                eepromCommitSafe();
+                eepromUnlock();
                 Serial.println("[MSG CMD] WiFi ayarlari guncellendi. Yeni SSID: " + wifi_ssid);
             }
         } else {
@@ -1617,9 +2168,11 @@ void checkIncomingAprsMessage(String line) {
             if (newIp.length() > 0) {
                 static_ip = newIp;
                 static_gw = newGw;
+                eepromLock();
                 eepromWriteStringSafe(EEPROM_ADDR_STATIC_IP, static_ip.c_str(), EEPROM_LEN_STATIC_IP);
                 eepromWriteStringSafe(EEPROM_ADDR_STATIC_GW, static_gw.c_str(), EEPROM_LEN_STATIC_IP);
-                EEPROM.commit();
+                eepromCommitSafe();
+                eepromUnlock();
                 Serial.println("[MSG CMD] IP ayarlari guncellendi. Yeni IP: " + static_ip + " GW: " + static_gw);
             }
         } else {
@@ -1661,10 +2214,12 @@ void checkIncomingAprsMessage(String line) {
                 digipeat_en = (op_mode == 1 || op_mode == 2);
                 char buf[16];
                 snprintf(buf, sizeof(buf), "%d", op_mode);
+                eepromLock();
                 eepromWriteStringSafe(EEPROM_ADDR_OP_MODE, buf, EEPROM_LEN_OP_MODE);
                 snprintf(buf, sizeof(buf), "%d", digipeat_en ? 1 : 0);
                 eepromWriteStringSafe(EEPROM_ADDR_DIGI, buf, EEPROM_LEN_DIGI);
-                EEPROM.commit();
+                eepromCommitSafe();
+                eepromUnlock();
                 String modeName = (op_mode == 0) ? "IGATE" : ((op_mode == 1) ? "DIGI" : "IGATE+DIGI");
                 Serial.println("[MSG CMD] Cihaz modu guncellendi. Yeni Mod: " + modeName);
             }
@@ -1704,28 +2259,86 @@ void checkIncomingAprsMessage(String line) {
     addToMsgHistory(source, text, msgno, acked);
 }
 
+// Konum (+ varsa DHT11 hava durumu alani + aprs_comment) iceren beacon govdesini
+// olusturur - handleBeacon() icinde IS ve RF gonderimleri (farkli zamanlarda
+// tetiklenebildikleri icin) AYNI payload'u paylasmak istedigi icin ayri fonksiyon.
+static String buildPositionBeaconPayload() {
+    String loc_payload = "!" + getBeaconLat() + aprs_table + getBeaconLon() + aprs_symbol;
+
+    // DHT11'den (GPIO41) gecerli bir okuma varsa standart APRS hava durumu alanini
+    // (ruzgar yon/hiz bilinmedigi icin "..." ile) konum paketine ekle - aprs.fi gibi
+    // istemciler bunu otomatik olarak sicaklik/nem grafigi olarak gosterir.
+    // Format: ".../...t<sicaklik F, 3 hane>h<nem %, 2 hane, 00=100%>"
+    if (dht_valid) {
+        int tempF = (int)round(dht_temp_c * 9.0 / 5.0 + 32.0);
+        int humid = (int)round(dht_humidity);
+        if (humid >= 100) humid = 0; // APRS spektrumunda 00 = %100 nem
+        char wxBuf[16];
+        snprintf(wxBuf, sizeof(wxBuf), ".../...t%03dh%02d", tempF, humid);
+        loc_payload += String(wxBuf);
+    }
+
+    loc_payload += aprs_comment;
+    return loc_payload;
+}
+
+// Sistem acildiktan sonra AFSK'nin ilk RF beacon'ini (kendini "hazirim" diye RF'ten
+// bildirmesi) bir kez gonderir - IS/baglanti dongusunden TAMAMEN BAGIMSIZ, sadece
+// AFSK_FIRST_BEACON_DELAY_MS (1 dakika) dolunca tetiklenir. Boylece normal beacon
+// dongusu (asagida, IS'e HEMEN baglanti prosedurunun bir parcasi olarak gonderir)
+// uzun bir beacon_interval'da uzun sure bekletilmeden, RF sadece kendi 1 dakikalik
+// guvenlik gecikmesini bekler.
+static bool firstRfBeaconSent = false;
+
 void handleBeacon() {
     if (beacon_interval <= 0) return;
 
     unsigned long now = millis();
     unsigned long intervalMs = (unsigned long)beacon_interval * 60000UL;
 
+    // Bu cagridan ONCE RF'in zaten "hazir" olup olmadigini yakala - asagidaki iki blok
+    // (tek-seferlik 1-dakika tetikleyicisi ve normal periyodik dongu) AYNI cagrida ikisi de
+    // true olabilir (orn. beacon_interval=1 dakika ise); bu durumda RF'in AYNI TURDA IKI
+    // KEZ gonderilmesini onlemek icin normal dongu SADECE bu cagridan once zaten hazirsa
+    // kendi RF'ini gonderir - yeni hazir olduysa onu zaten yukaridaki tek-seferlik blok yollar.
+    bool rfWasReadyBeforeThisCall = firstRfBeaconSent;
+
+    // AFSK'nin RF'ten kendini "hazirim" diye bildirmesi - sistem acildiktan sonra
+    // en az AFSK_FIRST_BEACON_DELAY_MS (1 dakika) gecmeden gonderilmez (pil ile
+    // calisirken ekran guc anahtarlarinin akim cekisiyle cakismamasi icin, bkz.
+    // config.h notu). APRS-IS'e giden normal beacon dongusu BUNDAN ETKILENMEZ -
+    // IS, WiFi/APRS-IS baglanti prosedurunun normal bir parcasi olarak HEMEN gider.
+    if (!firstRfBeaconSent && now >= AFSK_FIRST_BEACON_DELAY_MS) {
+        firstRfBeaconSent = true;
+        Serial.println("[BEACON RF] Ilk 'hazirim' beacon'i RF'ten gonderiliyor (acilistan 1 dakika sonra)...");
+        send_rf_beacon(buildPositionBeaconPayload());
+        txCount++;
+    }
+
     // 1. Konum (Location) Paketi - GPS fix varsa GPS konumu, yoksa EEPROM'daki sabit konum kullanilir
     if (now - lastBeaconTime > intervalMs || lastBeaconTime == 0) {
         lastBeaconTime = now;
 
-        String loc_payload = "!" + getBeaconLat() + aprs_table + getBeaconLon() + aprs_symbol + aprs_comment;
+        String loc_payload = buildPositionBeaconPayload();
 
-        // Internet (APRS-IS) baglantisi varsa TCP'den gonder (aprs.fi'de qAC/internet gorunumu icin)
+        // Internet (APRS-IS) baglantisi varsa TCP'den gonder (aprs.fi'de qAC/internet gorunumu icin) -
+        // sistem acilir acilmaz baglanti kurulur kurulmaz HEMEN gider (bkz. handleNetwork()'teki
+        // "lastBeaconTime = millis() - (beacon_interval*60000) + 5000" baglanti-sonrasi tetikleyici).
         if (espClient.connected()) {
             String loc_packet_is = aprs_callsign + ">APLIFP,TCPIP*:" + loc_payload;
             espClient.print(loc_packet_is + "\r\n");
             Serial.println("[BEACON IS] " + loc_packet_is);
         }
 
-        // RF (Telsiz) uzerinden gonder (Lokal telsizlerin duyabilmesi icin)
-        Serial.println("[BEACON RF] Konum paketi RF'ten gonderiliyor...");
-        send_rf_beacon(loc_payload);
+        // RF (Telsiz) uzerinden gonder - ilk RF beacon'i yukarida ayrica ele alindigi icin,
+        // burada normal periyodik dongu SADECE bu cagridan ONCE RF zaten hazirsa gonderir
+        // (yoksa 1 dakikadan once RF'e erken cikardi VEYA yukaridaki tek-seferlik blokle
+        // AYNI turda ikinci bir RF gonderimine sebep olurdu).
+        if (rfWasReadyBeforeThisCall) {
+            Serial.println("[BEACON RF] Konum paketi RF'ten gonderiliyor...");
+            send_rf_beacon(loc_payload);
+            txCount++;
+        }
 
         // Telemetri Paketi (sadece APRS-IS üzerinden)
         if (espClient.connected()) {
@@ -1756,6 +2369,7 @@ void handleBeacon() {
 
             Serial.println("[STATUS RF] Durum paketi RF'ten gonderiliyor...");
             send_rf_beacon(stat_payload);
+            txCount++;
         }
     }
 }

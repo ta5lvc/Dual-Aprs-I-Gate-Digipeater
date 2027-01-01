@@ -38,6 +38,12 @@ bool connectWiFi() {
 
 
 bool connectAprsIs() {
+  // Yeni baglanti denemesi basladi - onceki (varsa) dogrulama durumu artik gecersiz.
+  // Boylece asagidaki tum erken-cikis (return false) yollarindan HERHANGI birinde
+  // loraAprsVerified zaten false kalir, tek tek her hata dalinda ayrica sifirlamaya
+  // gerek kalmaz.
+  loraAprsVerified = false;
+
   char server[EEPROM_LEN_SERVER + 1] = {0};
   char portStr[EEPROM_LEN_PORT + 1]  = {0};
   char passStr[EEPROM_LEN_PASS + 1]  = {0};
@@ -82,13 +88,22 @@ bool connectAprsIs() {
   // NOT: connCount sadece basarili login sonrasi artirilacak
 
   // Sunucu once banner (#aprsc...) sonra login yaniti (#logresp...) gonderiyor
-  // "logresp" satirini bulana kadar en fazla 6 satir oku (maks 3 sn/satir)
+  // "logresp" satirini bulana kadar en fazla 4 satir oku (maks 1.5 sn/satir).
+  // ONEMLI: Bu fonksiyon loraTask (Core0) icinde CAGRIYI YAPAN kodla (loraLoop())
+  // AYNI gorevde, SENKRON calisiyor - bu bekleme boyunca processLoRaPacket() hic
+  // cagrilmaz. RadioLib'in SX1268 alici tamponu tek paketliktir: bu pencerede
+  // (eskiden en kotu ihtimalle 6*3sn=18sn olabiliyordu) YENI bir LoRa paketi
+  // gelirse kaybolabilir/uzerine yazilabilir. Once toplam bekleme suresini
+  // (18sn -> en fazla 6sn) kisalttik; ayrica ISR zaten paketi aldiysa (receivedFlag)
+  // burada hemen isleyip RadioLib'in FIFO'sunu bosaltiyoruz ki arka arkaya gelen
+  // ikinci bir paket icin yer acilsin.
   bool loginVerified = false;
   bool loginChecked  = false;
-  for (int attempt = 0; attempt < 6; attempt++) {
+  for (int attempt = 0; attempt < 4; attempt++) {
     // Bu satir icin veri bekle
     unsigned long lineWait = millis();
-    while (!aprsClient.available() && (millis() - lineWait) < 3000) {
+    while (!aprsClient.available() && (millis() - lineWait) < 1500) {
+      if (receivedFlag) processLoRaPacket(); // login beklerken gelen LoRa paketini kaybetme
       delay(20);
       feedWatchdog();
       yield();
@@ -137,7 +152,9 @@ bool connectAprsIs() {
     return false;
   }
 
-  // Baglanti ve login basarili
+  // Baglanti ve login basarili - artik aprsClient.connected()==true GERCEKTEN
+  // dogrulanmis bir oturumu temsil ediyor (AFSK'nin aprsVerified'iyle AYNI anlam).
+  loraAprsVerified = true;
   connCount++;                       // Sadece dogrulanan basarili loginlerde artir
   lastAprsDataMs = millis();         // zaman damgasini sifirla
   lastAprsKeepalive = millis();      // keepalive zamanlayicisini sifirla
@@ -210,6 +227,7 @@ void checkWiFiReconnect() {
   // APRS-IS baglantisinı da kapat (WiFi gelene kadar bosuna acik tutulmasin)
   if (aprsClient.connected()) {
     aprsClient.stop();
+    loraAprsVerified = false;
     Serial.println(F("[WiFi] WiFi koptu, APRS-IS baglantisi kapatildi."));
   }
 }
@@ -229,6 +247,7 @@ void checkWiFiAndInternetAndAPRS() {
     }
     Serial.println(F("[APRS-IS] Baglanti koptu, yeniden baglaniliyor..."));
     aprsClient.stop();
+    loraAprsVerified = false;
     connectAprsIs();
     return; // Reconnect denendi, bu iterasyon için yeter
   }
@@ -242,6 +261,7 @@ void checkWiFiAndInternetAndAPRS() {
     Serial.printf("[APRS-IS] %lu sn sessizlik - half-open TCP suplesi, yeniden baglaniliyor.\n",
                   (now - lastAprsDataMs) / 1000);
     aprsClient.stop();
+    loraAprsVerified = false;
     connectAprsIs();
   }
 }
